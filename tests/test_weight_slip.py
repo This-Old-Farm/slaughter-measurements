@@ -65,18 +65,27 @@ class WeightSlipTest(unittest.TestCase):
         self.assertEqual(rows[0]["weights"], ["", "BO", "411", "133", "140"])
         self.assertEqual(rows[1]["weights"], ["", "L", "124", "60", ""])
 
-    def test_gaps_and_unfinished_animals_get_blank_rows(self):
+    def test_gaps_get_blank_rows_and_unfinished_animals_show_what_is_in(self):
         rows = slip(
             animal("20B", "BEEF", "Steer", 1250, [400, 405], order=1),
-            animal("21B", "BEEF", "Steer", 1250, [400], order=2, complete=False),
+            animal("21B", "BEEF", "Steer", 1250, [400], order=2, complete=False, over_30_months=True),
             animal("23B", "BEEF", "Steer", 1250, [400, 405], order=3, dirty=True),
         )["rows"]
 
         self.assertEqual([row["number"] for row in rows], [20, 21, 22, 23])
-        self.assertEqual([row["status"] for row in rows], ["", "not finished", "not scanned", ""])
-        self.assertEqual(rows[1]["weights"], [""] * 5)
+        self.assertEqual([row["status"] for row in rows], ["finished", "not finished", "not scanned", "finished"])
+        self.assertEqual(rows[1]["weights"], ["TRUE", "S", "1250", "400", ""])
+        self.assertEqual(rows[1]["qa"], ["", "2"])
+        self.assertEqual(rows[2]["weights"], [""] * 5)
         self.assertEqual(rows[2]["qa"], ["", ""])
         self.assertEqual(rows[3]["qa"], ["DIRTY", "3"])
+
+    def test_not_hang_scanned_yet_shows_live_details(self):
+        row = slip(animal("50P", "PORK", "Boar", 403, [], complete=False, firearm=True, order=4))["rows"][0]
+
+        self.assertEqual(row["status"], "not finished")
+        self.assertEqual(row["weights"], ["", "BO", "411", "", ""])
+        self.assertEqual(row["qa"], ["FIREARM", "4"])
 
     def test_missing_weight_is_not_finished(self):
         rows = slip(
@@ -85,6 +94,8 @@ class WeightSlipTest(unittest.TestCase):
         )["rows"]
 
         self.assertEqual([row["status"] for row in rows], ["not finished", "not finished"])
+        self.assertEqual(rows[0]["weights"][2:], ["", "400", "405"])
+        self.assertEqual(rows[1]["weights"][2:], ["1250", "400", ""])
 
     def test_rows_follow_animal_number_not_scan_order(self):
         rows = slip(
@@ -117,6 +128,17 @@ class WeightSlipTest(unittest.TestCase):
         self.assertIn("Copy weights (M to Q)", page)
         self.assertIn("&lt;b&gt;", page)
         self.assertNotIn("<b>", page)
+
+
+    def test_page_shows_status_outside_the_copy_blocks(self):
+        page = weight_slip.render(
+            "2026-11-25",
+            slip(animal("1B", "BEEF", "Steer", 1250, [400], complete=False)),
+        )
+
+        self.assertIn('<tr class="not-finished">', page)
+        self.assertIn('<td class="status">not finished</td>', page)
+        self.assertIn(">FALSE\tS\t1250\t400\t</textarea>", page)
 
 
 if __name__ == "__main__":

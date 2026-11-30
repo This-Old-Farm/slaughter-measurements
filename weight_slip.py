@@ -19,8 +19,11 @@ Yield (R), Offals (S) or Slaughter Notes (T) columns:
     V  Order of Slaughter  the order of the day's live scans
 
 Rows run from the day's lowest animal number to its highest, the same
-order as the day's rows in the sheet. A number with no finished animal
-gets a blank row so the block still lines up.
+order as the day's rows in the sheet. A number with no live scan gets a
+blank row so the block still lines up. An animal whose carcass hasn't
+been hang scanned yet still gets what's known so far, with its hang
+weights blank, and a Status column (never copied) says whether each
+animal is finished.
 """
 
 import html
@@ -41,7 +44,7 @@ def animal_number(animal_id):
 
 
 def format_weight(weight):
-    return f"{weight:g}"
+    return "" if weight is None else f"{weight:g}"
 
 
 def sex_code(species, sex, dairy):
@@ -66,7 +69,7 @@ def finished(animal):
 
 
 def row_for(animal):
-    """The Weight Slip cells for one finished animal."""
+    """The Weight Slip cells for one animal, blank where a weight isn't in yet."""
     species = animal["species"]
     live_weight = animal["live"]["weight"]
     estimate = scan_sequence.estimate_with_blood(species, live_weight)
@@ -121,14 +124,17 @@ def weight_slip(match_result):
 
             if animal is None:
                 row["status"] = "not scanned"
-            elif not finished(animal):
-                row["status"] = "not finished"
             else:
+                row["status"] = "finished" if finished(animal) else "not finished"
                 row.update(row_for(animal))
 
             rows.append(row)
 
     return {"rows": rows, "unplaced": unplaced}
+
+
+def status_class(status):
+    return status.replace(" ", "-")
 
 
 def tsv(rows, key):
@@ -142,17 +148,17 @@ def render(date, slip):
 
     header = "".join(
         f"<th>{escape(name)}</th>"
-        for name in ["Animal #", "", *WEIGHTS_COLUMNS, "", *QA_COLUMNS, ""]
+        for name in ["Animal #", "", "Status", *WEIGHTS_COLUMNS, "", *QA_COLUMNS]
     )
 
     body = "".join(
-        "<tr>"
+        f'<tr class="{status_class(row["status"])}">'
         f"<td>{row['number']}</td><td>{escape(row['species'])}</td>"
+        f'<td class="status">{escape(row["status"])}</td>'
         + "".join(f'<td class="copy">{escape(cell)}</td>' for cell in row["weights"])
         + '<td class="gap"></td>'
         + "".join(f'<td class="copy">{escape(cell)}</td>' for cell in row["qa"])
-        + f'<td class="secondary-text">{escape(row["status"])}</td>'
-        "</tr>"
+        + "</tr>"
         for row in rows
     )
 
@@ -194,13 +200,16 @@ def render(date, slip):
   th, td {{ padding: 0.25em 0.6em; border-bottom: 1px solid #ddd; text-align: left; white-space: nowrap; }}
   th {{ font-weight: 600; }}
   td.gap {{ border-bottom: none; width: 1.5em; }}
+  td.status {{ color: var(--brown); user-select: none; }}
+  tr.finished td.status {{ color: var(--green); }}
+  tr.not-finished td.copy {{ background: #f6f1ee; }}
   #copied {{ color: var(--green); }}
   textarea.clipboard {{ position: absolute; left: -9999px; }}
 </style>
 </head>
 <body>
 <h1>Weight Slip</h1>
-<p class="secondary-text">Temporary until LAPIS fills the Weight Slip. Rows are in animal-number order, like the day's rows in the sheet. Click into the sheet's first row for the day in column M (or U), then paste.</p>
+<p class="secondary-text">Temporary until LAPIS fills the Weight Slip. Rows are in animal-number order, like the day's rows in the sheet. Animals not finished at hang show what's in so far; the Status column isn't copied. Click into the sheet's first row for the day in column M (or U), then paste.</p>
 <form method="get" action="/weightslip">
   <label>Slaughter day <input type="date" name="date" value="{escape(date)}"></label>
   <button type="submit">Show</button>
