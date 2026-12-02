@@ -20,6 +20,11 @@ Endpoints:
         A day's finished animals laid out like the Weight Slip sheet,
         to copy and paste in until LAPIS can (#77). See weight_slip.py.
 
+    GET /usda[?date=YYYY-MM-DD]
+        A day's head count, live weight and hang weight totals by
+        species and sex/type for the USDA inspector, with notes on
+        possible discrepancies. See usda_report.py.
+
     GET /live, /live/a, /live/b, /live/c, /live/d
         Candidate live-station pages (#62), all fed by
         GET /live_status: the animal being scanned now and today's
@@ -57,6 +62,7 @@ import live_status
 import local_time
 import matching
 import schema
+import usda_report
 import weight_slip
 
 # ============================================================
@@ -517,6 +523,34 @@ class Handler(BaseHTTPRequestHandler):
             self._send(
                 200,
                 weight_slip.render(date_str, weight_slip.weight_slip(result)),
+                "text/html; charset=utf-8",
+            )
+
+            return
+
+        # ====================================================
+        # USDA summary page
+        # ====================================================
+
+        if parsed.path == "/usda":
+            date_str = qs.get("date", [local_time.local_today().isoformat()])[0]
+
+            conn = sqlite3.connect(DB_PATH)
+
+            try:
+                result = matching.match_day(conn, date_str)
+
+            except ValueError:
+                self._send(400, "date must be YYYY-MM-DD", "text/plain")
+
+                return
+
+            finally:
+                conn.close()
+
+            self._send(
+                200,
+                usda_report.render(date_str, usda_report.summary(result)),
                 "text/html; charset=utf-8",
             )
 
