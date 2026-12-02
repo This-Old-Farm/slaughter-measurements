@@ -91,13 +91,40 @@ class UsdaReportTest(unittest.TestCase):
         result = report(
             [
                 live("1B", "BEEF", "Steer", 1200, missing=["dirty"]),
-                live("3B", "BEEF", "Steer", 1200, weights=[1180, 1200]),
+                live("2B", "BEEF", "Steer", 1200, weights=[1180, 1200]),
             ],
             [hang("a", 360), hang("b", 360), hang("c", 500), hang("d", 200), hang("e", 360)],
         )
 
         self.assertEqual(result["notes"], [])
         self.assertNotIn("Notes", usda_report.render("2026-11-25", result))
+
+    def test_animal_id_never_scanned_counts_as_missing_everything(self):
+        # 2B's ID was never scanned, so 3B gets its halves and 3B's are left over.
+        result = report(
+            [live("1B", "BEEF", "Steer", 1200), live("3B", "BEEF", "Heifer", 1100)],
+            [hang("a", 360), hang("b", 360), hang("c", 380), hang("d", 380), hang("e", 330), hang("f", 330)],
+        )
+
+        unknown = species(result, "UNKNOWN")
+        self.assertEqual(unknown["label"], "Species not known")
+        self.assertEqual(
+            [(group["name"], group["count"], group["live_count"], group["hang"]) for group in unknown["groups"]],
+            [("Sex/type not scanned", 1, 0, 660)],
+        )
+        self.assertEqual(species(result, "BEEF")["total"]["hang"] + unknown["total"]["hang"], 2140)
+        self.assertEqual(
+            result["notes"],
+            [{"animal_id": "2", "notes": ["No animal ID scanned", "No sex/type scanned", "No live weight"]}],
+        )
+
+    def test_notes_are_in_animal_number_order(self):
+        result = report(
+            [live("5B", "BEEF", None, 1200, missing=["sex"]), live("3B", "BEEF", "Steer", None)],
+            [hang("a", 360), hang("b", 360), hang("c", 360), hang("d", 360)],
+        )
+
+        self.assertEqual([note["animal_id"] for note in result["notes"]], ["3B", "4", "5B"])
 
     def test_unfinished_animal_counts_the_hang_weight_so_far(self):
         result = report([live("1B", "BEEF", "Steer", 1200)], [hang("a", 360)])

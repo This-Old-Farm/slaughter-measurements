@@ -11,18 +11,29 @@ totals: an animal with no sex/type scanned, and one with no live
 weight. A live total that is short says how many animals it covers.
 Hang weights can't be missed (a hang tag is only saved with a weight),
 so other checks from matching.py stay off this page on purpose.
+
+An animal whose ID was never scanned at live shows up as a gap in the
+day's animal numbers. Each gap counts as one head with its ID, sex/type
+and live weight missing, under "Species not known" since only the ID
+says the species. The hang tags left over once every scanned animal
+has its tags are most likely its carcass, so their weight is added
+there, which keeps the day's hang total whole. With no gap to add them
+to, they're left off.
 """
 
 import html
 
+import weight_slip
+
 SPECIES_ORDER = ["BEEF", "PORK", "LAMB"]
 SPECIES_NAMES = {"BEEF": "Beef", "PORK": "Hogs", "LAMB": "Lambs and goats"}
+UNSCANNED_SEX = "Sex/type not scanned"
 
 
 def group_name(animal):
     """The sex/type row an animal counts under."""
     if animal["sex"] is None:
-        return "Sex/type not scanned"
+        return UNSCANNED_SEX
 
     if animal["species"] == "BEEF" and animal["sex"] == "Cow" and animal["dairy"]:
         return "Cow (dairy)"
@@ -50,9 +61,25 @@ def add(group, animal):
         group["live_count"] += 1
 
 
+def unscanned_animal(number):
+    """A gap in the day's animal numbers, shaped like a matched animal."""
+    return {
+        "animal_id": str(number),
+        "id_scanned": False,
+        "species": None,
+        "sex": None,
+        "dairy": None,
+        "live": {"weight": None},
+        "hang": [],
+    }
+
+
 def notes_for(animal):
     """What's missing from an animal's live scans, if anything."""
     notes = []
+
+    if animal.get("id_scanned") is False:
+        notes.append("No animal ID scanned")
 
     if animal["sex"] is None:
         notes.append("No sex/type scanned")
@@ -71,7 +98,17 @@ def summary(match_result):
     species_groups = {}
     notes = []
 
-    for animal in match_result["animals"]:
+    animals = list(match_result["animals"])
+    numbers = {weight_slip.animal_number(animal["animal_id"]) for animal in animals} - {None}
+
+    if numbers:
+        animals += [
+            unscanned_animal(number)
+            for number in range(min(numbers), max(numbers) + 1)
+            if number not in numbers
+        ]
+
+    for animal in animals:
         species = animal["species"] or "UNKNOWN"
         entry = species_groups.setdefault(species, {"total": new_group("Total"), "groups": {}})
         name = group_name(animal)
@@ -82,12 +119,26 @@ def summary(match_result):
         if missing := notes_for(animal):
             notes.append({"animal_id": animal["animal_id"], "notes": missing})
 
+    leftover = match_result["unmatched_hang"]
+
+    # With no gap there's no head to put the weight under, so it stays
+    # off rather than showing hang weight for zero animals.
+    if leftover and "UNKNOWN" in species_groups and species_groups["UNKNOWN"]["groups"].get(UNSCANNED_SEX):
+        entry = species_groups.setdefault("UNKNOWN", {"total": new_group("Total"), "groups": {}})
+        leftover_weight = sum(scan["weight"] for scan in leftover if scan["weight"] is not None)
+
+        for group in [entry["groups"].setdefault(UNSCANNED_SEX, new_group(UNSCANNED_SEX)), entry["total"]]:
+            group["hang"] += leftover_weight
+
+    # Animal-number order, so a missing ID sits where it belongs.
+    notes.sort(key=lambda note: (weight_slip.animal_number(note["animal_id"]) is None, weight_slip.animal_number(note["animal_id"]) or 0))
+
     order = SPECIES_ORDER + sorted(set(species_groups) - set(SPECIES_ORDER))
 
     species = [
         {
             "species": name,
-            "label": SPECIES_NAMES.get(name, "Species not scanned"),
+            "label": SPECIES_NAMES.get(name, "Species not known"),
             "groups": sorted(species_groups[name]["groups"].values(), key=lambda group: group["name"]),
             "total": species_groups[name]["total"],
         }
