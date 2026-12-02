@@ -64,8 +64,7 @@ class UsdaReportTest(unittest.TestCase):
 
         pork = species(result, "PORK")
         self.assertEqual((pork["total"]["count"], pork["total"]["live"]), (1, 280))
-        self.assertEqual(result["day_notes"], [])
-        self.assertEqual(result["animal_notes"], [])
+        self.assertEqual(result["notes"], [])
 
     def test_missing_live_weight_is_noted_and_left_out_of_the_total(self):
         result = report(
@@ -75,42 +74,36 @@ class UsdaReportTest(unittest.TestCase):
 
         total = species(result, "BEEF")["total"]
         self.assertEqual((total["live"], total["live_count"], total["count"]), (1200, 1, 2))
+        self.assertEqual(total["hang"], 1500)
         self.assertEqual(usda_report.format_total(total["live"], total["live_count"], total["count"]), "1,200 (1 of 2)")
-        self.assertEqual(result["animal_notes"][0]["animal_id"], "2B")
-        self.assertIn("live has no valid weight", result["animal_notes"][0]["reasons"])
+        self.assertEqual(result["notes"], [{"animal_id": "2B", "notes": ["No live weight"]}])
 
-    def test_leftover_hang_tags_suggest_a_missed_live_scan(self):
-        result = report(
-            [live("1B", "BEEF", "Steer", 1200)],
-            [hang("a", 360), hang("b", 360), hang("c", 390), hang("d", 390)],
-        )
-
-        self.assertEqual(len(result["day_notes"]), 1)
-        self.assertIn("2 hang tags left over", result["day_notes"][0])
-        self.assertIn("c, d", result["day_notes"][0])
-
-    def test_gap_in_animal_numbers_is_noted(self):
-        result = report(
-            [live("10B", "BEEF", "Steer", 1200), live("12B", "BEEF", "Steer", 1200)],
-            [hang("a", 360), hang("b", 360), hang("c", 360), hang("d", 360)],
-        )
-
-        self.assertEqual(len(result["day_notes"]), 1)
-        self.assertIn("animal number 11,", result["day_notes"][0])
-
-    def test_unfinished_animal_is_noted_and_left_out_of_the_hang_total(self):
-        result = report([live("1B", "BEEF", "Steer", 1200)], [hang("a", 360)])
-
-        total = species(result, "BEEF")["total"]
-        self.assertEqual((total["hang_count"], total["live_count"]), (0, 1))
-        self.assertIn("only 1 of 2 hang weights so far", result["animal_notes"][0]["reasons"][-1])
-
-    def test_missing_sex_gets_its_own_row(self):
+    def test_missing_sex_gets_its_own_row_and_a_note(self):
         result = report([live("1L", "LAMB", None, 120, missing=["sex"])], [hang("a", 60)])
 
         lamb = species(result, "LAMB")
         self.assertEqual(lamb["groups"][0]["name"], "Sex/type not scanned")
-        self.assertEqual(result["animal_notes"][0]["reasons"], ["live scan sequence missing sex"])
+        self.assertEqual(result["notes"], [{"animal_id": "1L", "notes": ["No sex/type scanned"]}])
+
+    def test_other_qa_flags_stay_off_the_page(self):
+        # A missed live scan leaves hang tags over and shifts the yields,
+        # and a step other than sex/type is skipped: none of it is noted.
+        result = report(
+            [
+                live("1B", "BEEF", "Steer", 1200, missing=["dirty"]),
+                live("3B", "BEEF", "Steer", 1200, weights=[1180, 1200]),
+            ],
+            [hang("a", 360), hang("b", 360), hang("c", 500), hang("d", 200), hang("e", 360)],
+        )
+
+        self.assertEqual(result["notes"], [])
+        self.assertNotIn("Notes", usda_report.render("2026-11-25", result))
+
+    def test_unfinished_animal_counts_the_hang_weight_so_far(self):
+        result = report([live("1B", "BEEF", "Steer", 1200)], [hang("a", 360)])
+
+        self.assertEqual(species(result, "BEEF")["total"]["hang"], 360)
+        self.assertEqual(result["notes"], [])
 
     def test_page_renders_and_escapes(self):
         page = usda_report.render("2026-11-25", report([live("<b>", "BEEF", "Steer", None)], []))
