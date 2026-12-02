@@ -165,7 +165,7 @@ def render(date, report):
     --action: #4b9b4f;
     --action-border: #009b07;
   }}
-  body {{ font-family: "Jost", system-ui, sans-serif; color: var(--black); margin: 1em; }}
+  body {{ font-family: "Jost", system-ui, sans-serif; color: var(--black); margin: 1em; font-size: 1.4rem; }}
   .secondary-text {{ color: var(--brown); }}
   button {{
     font: inherit; padding: 0.5em 1em; background: var(--action); color: #fff;
