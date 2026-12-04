@@ -8,7 +8,9 @@ listen.py pointed at them, then reads commands from stdin.
 Usage (once running):
     scan A123-4        -> simulate scanning barcode "A123-4"
     A123-4             -> shorthand: anything that isn't a number is a scan
-    weight 65.5        -> simulate the scale sending 65.5
+    weight 65.5        -> simulate the scale settling on 65.5: two motion
+                          frames, then a stable one, in the live
+                          MSI-8000HD's frame format (see scale_frame.py)
     65.5               -> shorthand: anything that parses as a float is a weight
 
 Ctrl-C or EOF exits and tears everything down.
@@ -25,6 +27,8 @@ import time
 from shutil import which
 
 from evdev import InputDevice, UInput, ecodes
+
+import scale_frame
 
 SCANNER_NAME = "Simulated Scanner"
 
@@ -162,7 +166,18 @@ def main():
         print(f"[sim] scanned {text!r}", flush=True)
 
     def inject_weight(value):
-        os.write(scale_master, f"{value}\n".encode("ascii"))
+        try:
+            weight = float(value)
+        except ValueError:
+            print(f"[sim] {value!r} is not a weight", flush=True)
+            return
+        # Each live frame is followed by an extra CR LF, like the real
+        # MSI-8000HD's print string.
+        frames = [
+            scale_frame.frame(weight, unit="l", status=status) + "\r\n"
+            for status in ("M", "M", " ")
+        ]
+        os.write(scale_master, "".join(frames).encode("ascii"))
         print(f"[sim] sent weight {value}", flush=True)
 
     def shutdown():

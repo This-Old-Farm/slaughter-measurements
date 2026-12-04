@@ -54,9 +54,9 @@ sudo python3 practice.py --fresh
 
 It stops the listen service, runs `listen.py` and `shout.py` against a separate practice database (`/var/lib/slaughter/practice.db`), and serves the pages on port 8080 (`http://<PC name>:8080/live`, `/display`, `/matches`). The real database and the pages on port 80 are not touched.
 
-- **Live scale:** sends a plausible weight for the species about 2 seconds after each animal ID scan.
+- **Live scale:** streams frames like the real indicator, about once a second: -2 lb while the scale is empty, then a couple of motion frames and a plausible weight for the species about 2 seconds after each animal ID scan.
 - **Hang scale:** holds a half-carcass reading sized to the next live animal, captured as soon as a tag is scanned.
-- **Overrides:** type a weight and Enter to set the next one, e.g. `0` (live), `l 1250`, or `h -2`, to practice a bad reading and a rescan.
+- **Overrides:** type a weight and Enter to set the next one, e.g. `0` (live), `l 1250`, or `h -2`, to practice a bad reading and a rescan. A live weight of 0 or less is never saved: the scan keeps waiting until a real weight arrives or the animal is rescanned.
 - **Practice panel:** while practice runs, `/live` shows a panel that does the same from the page. It has bad-reading buttons, a box to send any weight, and a switch to turn automatic weights off so every weight is sent by hand.
 
 Ctrl-C ends practice and restarts the listen service. Leave out `--fresh` to keep the previous practice session's scans.
@@ -103,6 +103,28 @@ This is commonly written as:
 ``` text
 9600-8-N-1
 ```
+
+The indicator's print string must be set to stream the same fixed-width frame as the hang scale's IQ355+, about once a second. With an empty scale it sends:
+
+``` text
+b'\x02-      2lG \r\n\r\n'
+```
+
+That is STX, the polarity (`-` negative, a space positive), the 7-character weight field (`      2`), `l` (pounds; this indicator sends a lowercase `l`), `G` (gross), the status (a space is stable; `M` means motion), then CR LF and an extra CR LF. An empty scale reads -2 lb.
+
+`listen.py` only parses whole lines, so two frames arriving together are never read as one weight (#54). After an animal ID scan it saves the first stable, gross, positive weight in pounds. Zero and negative readings and motion are skipped without using up the scan. A reading over 3,000 lb is refused with a warning in the log instead of being saved. See `scale_frame.py`.
+
+If the print string goes back to bare numbers with no line ending, `listen.py` saves nothing and logs that it dropped scale data with no line ending.
+
+To see what the indicator is sending, stop listen (it holds the port), watch the port, then start listen again:
+
+``` bash
+sudo systemctl stop listen-slaughter-measurements
+sudo python3 -c "import serial;s=serial.Serial('/dev/ttyS0',9600,timeout=1);[print(repr(b),flush=True) for b in iter(lambda:s.read(64),None) if b]"
+sudo systemctl start listen-slaughter-measurements
+```
+
+Nothing is recorded while listen is stopped. Press Ctrl-C to stop watching.
 
 ### Hang Scale Indicator
 

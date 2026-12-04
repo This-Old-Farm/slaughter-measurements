@@ -10,6 +10,7 @@ import serial
 from evdev import InputDevice, ecodes
 
 import local_time
+import scale_frame
 import scan_sequence
 import schema
 
@@ -395,6 +396,9 @@ class LiveStation(Station):
         self.sequence = None
         self.sequence_id = None
 
+        # The MSI-8000HD streams frames about once a second (#54).
+        self.frames = scale_frame.LiveFrames(self.name)
+
     def handle_barcode(self, barcode):
 
         barcode = barcode.upper()
@@ -577,23 +581,26 @@ class LiveStation(Station):
 
     def handle_scale(self):
 
-        raw = self.scale.readline()
+        # Read what's waiting without blocking. LiveFrames keeps any
+        # partial frame for the next read, so a weight is only ever
+        # parsed from one whole frame (#54).
+        data = self.scale.read(self.scale.in_waiting or 1)
 
-        if not raw:
+        if not data:
             return
 
-        try:
-            weight_text = raw.decode("ascii").strip()
+        # With no animal ID waiting, the stream is only kept in step.
+        if self.scan_code is None:
+            self.frames.lines(data)
 
-            weight = float(weight_text)
+            return
 
-        except (UnicodeDecodeError, ValueError):
-            log.warning(
-                "%s: Invalid scale data: %r",
-                self.name,
-                raw,
-            )
+        # The first stable, positive, plausible weight after the
+        # animal ID scan. The empty scale's -2 lb and motion frames
+        # are skipped, so they don't use up the scan.
+        weight = self.frames.weight(data)
 
+        if weight is None:
             return
 
         self.save_measurement(weight)
@@ -615,7 +622,7 @@ class HangStation(Station):
         if not raw:
             return
 
-        weight = self.parse_iq355(raw)
+        weight = scale_frame.parse(raw, self.name)
 
         if weight is None:
             return
@@ -630,251 +637,6 @@ class HangStation(Station):
             return
 
         self.save_measurement(weight)
-
-    # ========================================================
-    # IQ355+ continuous-stream parser
-    # ========================================================
-
-    def parse_iq355(self, raw):
-        """
-        IQ355+ continuous output format:
-
-        <STX><POL><WWWWWWW><UNIT><G/N><S><TERM>
-
-        STX:
-            ASCII 02
-
-        POL:
-            space = positive
-            -     = negative
-            ^     = overload
-            ]     = underrange
-
-        WWWWWWW:
-            7-character weight field
-
-        UNIT:
-            L = pounds
-            K = kilograms
-            T = tons
-            G = grams
-            O = ounces
-
-        G/N:
-            G = gross
-            N = net
-
-        STATUS:
-            space = valid
-            I     = invalid
-            M     = motion
-            O     = over/under range
-
-        For the HANG station, only a VALID, GROSS,
-        POUNDS reading is accepted.
-        """
-
-        # ----------------------------------------------------
-        # Decode ASCII
-        # ----------------------------------------------------
-
-        try:
-            message = raw.decode("ascii")
-
-        except UnicodeDecodeError:
-            log.warning(
-                "%s: Non-ASCII IQ355+ data: %r",
-                self.name,
-                raw,
-            )
-
-            return None
-
-        # ----------------------------------------------------
-        # Remove ONLY CR/LF.
-        #
-        # Do NOT use .strip().
-        #
-        # A trailing space in the IQ355+ data is meaningful:
-        # it means the reading status is VALID.
-        # ----------------------------------------------------
-
-        message = message.rstrip("\r\n")
-
-        # ----------------------------------------------------
-        # Verify STX
-        # ----------------------------------------------------
-
-        if not message:
-            return None
-
-        if ord(message[0]) != 0x02:
-            log.debug(
-                "%s: IQ355+ packet missing STX: %r",
-                self.name,
-                raw,
-            )
-
-            return None
-
-        # ----------------------------------------------------
-        # Remove STX
-        # ----------------------------------------------------
-
-        data = message[1:]
-
-        # ----------------------------------------------------
-        # Expected fixed-width payload:
-        #
-        # POL       1
-        # WEIGHT    7
-        # UNIT      1
-        # G/N       1
-        # STATUS    1
-        #
-        # Total = 11 characters
-        # ----------------------------------------------------
-
-        if len(data) != 11:
-            log.debug(
-                "%s: IQ355+ unexpected packet length %d: %r",
-                self.name,
-                len(data),
-                raw,
-            )
-
-            return None
-
-        # ----------------------------------------------------
-        # Split fields
-        # ----------------------------------------------------
-
-        polarity = data[0]
-
-        weight_text = data[1:8]
-
-        unit = data[8]
-
-        gross_net = data[9]
-
-        status = data[10]
-
-        # ----------------------------------------------------
-        # Polarity
-        # ----------------------------------------------------
-
-        if polarity == " ":
-            negative = False
-
-        elif polarity == "-":
-            negative = True
-
-        elif polarity == "^":
-            log.warning(
-                "%s: IQ355+ reports overload.",
-                self.name,
-            )
-
-            return None
-
-        elif polarity == "]":
-            log.warning(
-                "%s: IQ355+ reports underrange.",
-                self.name,
-            )
-
-            return None
-
-        else:
-            log.warning(
-                "%s: IQ355+ unknown polarity: %r",
-                self.name,
-                polarity,
-            )
-
-            return None
-
-        # ----------------------------------------------------
-        # Status
-        # ----------------------------------------------------
-
-        if status == "M":
-            # Motion is normal while the carcass is moving.
-            # Ignore it and continue waiting for a valid
-            # stable reading.
-            return None
-
-        if status == "I":
-            # Invalid reading.
-            return None
-
-        if status == "O":
-            log.warning(
-                "%s: IQ355+ reports over/under range.",
-                self.name,
-            )
-
-            return None
-
-        if status != " ":
-            log.warning(
-                "%s: IQ355+ unknown status: %r",
-                self.name,
-                status,
-            )
-
-            return None
-
-        # ----------------------------------------------------
-        # Units
-        # ----------------------------------------------------
-
-        if unit != "L":
-            log.warning(
-                "%s: IQ355+ ignored reading because unit is %r, not pounds.",
-                self.name,
-                unit,
-            )
-
-            return None
-
-        # ----------------------------------------------------
-        # Gross / Net
-        # ----------------------------------------------------
-
-        if gross_net != "G":
-            log.warning(
-                "%s: IQ355+ ignored reading because mode is %r, not gross.",
-                self.name,
-                gross_net,
-            )
-
-            return None
-
-        # ----------------------------------------------------
-        # Weight
-        # ----------------------------------------------------
-
-        try:
-            weight = float(weight_text.strip())
-
-        except ValueError:
-            log.warning(
-                "%s: IQ355+ invalid weight field: %r",
-                self.name,
-                weight_text,
-            )
-
-            return None
-
-        if negative:
-            weight = -weight
-
-        # ----------------------------------------------------
-        # Valid hanging weight
-        # ----------------------------------------------------
-
-        return weight
 
 
 # ============================================================
@@ -925,6 +687,7 @@ try:
         name="live",
         scanner_device=LIVE_SCANNER_DEVICE,
         scale_device=LIVE_SCALE_DEVICE,
+        # Never block: LiveStation buffers partial frames itself.
         scale_timeout=0,
     )
 
