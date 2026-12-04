@@ -10,8 +10,9 @@ service and use the scanners:
 It stops the listen service, then runs listen.py and shout.py against
 a separate practice database and plays both scales:
 
-- live: a plausible weight for the species about 2 seconds after each
-  animal ID scan
+- live: streams -2 lb (an empty scale) about once a second, and
+  settles on a plausible weight for the species about 2 seconds after
+  each animal ID scan
 - hang: a steady half-carcass reading sized to the next live animal,
   so yields stay in matching's bands. It is captured as soon as a
   hang tag is scanned, as if the carcass were already on the scale.
@@ -19,7 +20,7 @@ a separate practice database and plays both scales:
 Type a weight and Enter to override the next one, e.g. to practice a
 bad reading and a rescan:
 
-    0          next live weight is 0
+    0          next live weight is 0 (never saved: the scan keeps waiting)
     l 1250     next live weight is 1250
     h -2       next hang weight is -2
 
@@ -47,6 +48,7 @@ import time
 
 import local_time
 import matching
+import scale_frame
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -61,6 +63,13 @@ LIVE_WEIGHTS = {
 
 # Seconds between an animal ID scan and its fake live weight.
 LIVE_DELAY = 2.0
+
+# The MSI-8000HD streams a frame about once a second, reading -2 lb
+# while the scale is empty, and in motion for a few frames before a
+# weight settles.
+LIVE_INTERVAL = 1.0
+EMPTY_LIVE_WEIGHT = -2
+LIVE_MOTION_FRAMES = 2
 
 # The IQ355+ streams readings continuously; this is how often.
 HANG_INTERVAL = 0.2
@@ -106,39 +115,59 @@ class Scales:
             pass
 
     # --------------------------------------------------------
-    # Live: MSI-8000HD, one line per weight
+    # Live: MSI-8000HD, a continuous stream of frames (#54)
     # --------------------------------------------------------
 
     def run_live(self):
         conn = sqlite3.connect(self.db_path, timeout=5)
         waiting_since = {}
-        weighed = set()
 
-        while not self.stopping.wait(0.25):
+        # The animal being weighed: its sequence id, weight, and how
+        # many motion frames are left before the weight settles.
+        weighing = None
+
+        while not self.stopping.wait(LIVE_INTERVAL):
             # The newest sequence is the one listen is waiting on.
             row = conn.execute(
                 "SELECT id, species, measurement_id FROM animal_details ORDER BY id DESC LIMIT 1"
             ).fetchone()
 
-            if row is None or row[2] is not None or row[0] in weighed:
+            waiting = row is not None and row[2] is None
+
+            # Weighed, or a new animal ID: the scale empties.
+            if weighing is not None and (not waiting or weighing["sequence"] != row[0]):
+                weighing = None
+
+            if waiting:
+                sequence_id, species = row[0], row[1]
+                since = waiting_since.setdefault(sequence_id, time.monotonic())
+
+                with self.lock:
+                    override = self.live_override
+                    self.live_override = None
+
+                # An override settles right away, like a weight sent by hand.
+                if override is not None:
+                    weighing = {"sequence": sequence_id, "weight": override, "motion": 0}
+                    log(f"live scale reads {override:g} lb")
+
+                elif weighing is None and self.auto and time.monotonic() - since >= LIVE_DELAY:
+                    weight = random.randint(*LIVE_WEIGHTS.get(species, (500, 1000)))
+                    weighing = {
+                        "sequence": sequence_id,
+                        "weight": weight,
+                        "motion": LIVE_MOTION_FRAMES,
+                    }
+                    log(f"live scale settling on {weight:g} lb")
+
+            if weighing is None:
+                self.write(self.live_fd, scale_frame.frame(EMPTY_LIVE_WEIGHT, unit="l") + "\r\n")
                 continue
 
-            sequence_id, species = row[0], row[1]
-            since = waiting_since.setdefault(sequence_id, time.monotonic())
-
-            with self.lock:
-                weight = self.live_override
-                self.live_override = None
-
-            if weight is None:
-                if not self.auto or time.monotonic() - since < LIVE_DELAY:
-                    continue
-
-                weight = random.randint(*LIVE_WEIGHTS.get(species, (500, 1000)))
-
-            self.write(self.live_fd, f"{weight:g}\r\n")
-            weighed.add(sequence_id)
-            log(f"live scale sent {weight:g} lb")
+            status = "M" if weighing["motion"] > 0 else " "
+            weighing["motion"] -= 1
+            live_frame = scale_frame.frame(weighing["weight"], unit="l", status=status)
+            self.write(self.live_fd, live_frame + "\r\n")
 
     # --------------------------------------------------------
     # Hang: IQ355+, a continuous stream of fixed-width frames
@@ -167,11 +196,6 @@ class Scales:
 
         return None, random.randint(300, 450)
 
-    def iq355_frame(self, weight, status=" "):
-        """A reading; status " " is valid and "M" is motion, which listen ignores."""
-        polarity = "-" if weight < 0 else " "
-        return f"\x02{polarity}{abs(weight):>7g}LG{status}\r\n"
-
     def run_hang(self):
         conn = sqlite3.connect(self.db_path, timeout=5)
 
@@ -193,7 +217,7 @@ class Scales:
             # a weight is sent by hand.
             status = " " if override is not None or self.auto else "M"
 
-            self.write(self.hang_fd, self.iq355_frame(streaming, status))
+            self.write(self.hang_fd, scale_frame.frame(streaming, status=status))
 
             if time.monotonic() - checked < 1:
                 continue
