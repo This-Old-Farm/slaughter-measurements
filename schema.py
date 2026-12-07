@@ -42,13 +42,15 @@ ANIMAL_DETAILS_SCHEMA = """
     """
 
 
-# Hand corrections from the /edit page, one field of one animal per
-# row, added and never changed. See corrections.py.
+# Hand corrections from the /edit page, one field of one animal (or
+# of one scan sequence) per row, added and never changed. See
+# corrections.py.
 CORRECTIONS_SCHEMA = """
     CREATE TABLE IF NOT EXISTS corrections (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         slaughter_date TEXT NOT NULL,
         animal_id TEXT NOT NULL,
+        sequence_id INTEGER,
         field TEXT NOT NULL,
         value TEXT,
         recorded_at TEXT NOT NULL DEFAULT (datetime('now'))

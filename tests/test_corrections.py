@@ -16,12 +16,13 @@ class CorrectionsTest(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
 
-    def live(self, animal_id, species, weight, time, **answers):
+    def live(self, animal_id, species, weight, time, offals=None, **answers):
         cursor = self.conn.execute(
             "INSERT INTO measurements (order_of_slaughter, scan_code, station, weight, recorded_at)"
             " VALUES (0, ?, 'live', ?, ?)",
             (animal_id, weight, f"{DATE} {time}"),
         )
+        answers["offals"] = offals
         columns = "".join(f", {step}" for step in answers)
         self.conn.execute(
             f"INSERT INTO animal_details (measurement_id, animal_id, species, recorded_at{columns})"
@@ -161,12 +162,101 @@ class CorrectionsTest(unittest.TestCase):
         corrections.save(self.conn, "2026-10-21", [], [])
         self.save({"animal_id": "1P", "field": "weight", "value": 260})
 
-        self.assertEqual(corrections.load(self.conn, "2026-10-21"), {"order": None, "animals": {}})
+        self.assertEqual(corrections.load(self.conn, "2026-10-21"), {"order": None, "animals": {}, "sequences": {}})
 
     def test_database_without_the_table_has_no_corrections(self):
         conn = sqlite3.connect(":memory:")
 
-        self.assertEqual(corrections.load(conn, DATE), {"order": None, "animals": {}})
+        self.assertEqual(corrections.load(conn, DATE), {"order": None, "animals": {}, "sequences": {}})
+
+    def sequence_ids(self, animal_id):
+        return [
+            row[0]
+            for row in self.conn.execute("SELECT id FROM animal_details WHERE animal_id = ? ORDER BY id", (animal_id,))
+        ]
+
+    def wrong_label_day(self):
+        """
+        Like 2026-12-07: 7B is weighed with no answers, then 6B's label
+        is scanned by mistake and the answers go under it.
+        """
+        self.live("6B", "BEEF", 1316, "12:00:00", firearm=0, dirty=0, over_30_months=0, dairy=0, sex="Heifer", offals="L,H")
+        self.live("7B", "BEEF", 1054, "12:10:00", offals="T")
+        self.live("6B", "BEEF", 1054, "12:10:15", firearm=1, dirty=0, over_30_months=0, dairy=0, sex="Heifer", offals="L,H")
+
+    def test_moved_sequence_takes_weight_and_answers_but_not_offals(self):
+        self.wrong_label_day()
+        accident = self.sequence_ids("6B")[1]
+
+        self.save({"sequence_id": accident, "field": "animal_id", "value": "7b"})
+
+        six, seven = self.animals()
+        self.assertEqual(six["animal_id"], "6B")
+        self.assertEqual(six["live"]["weights"], [1316])
+        self.assertEqual(six["live"]["weight"], 1316)
+        self.assertFalse(six["firearm"])
+        self.assertEqual(six["offals"], ["L", "H"])
+        self.assertNotIn("live reweighed 2 times", six["qa"])
+
+        self.assertEqual(seven["live"]["weight"], 1054)
+        self.assertTrue(seven["firearm"])
+        self.assertEqual(seven["sex"], "Heifer")
+        self.assertEqual(seven["offals"], ["T"])
+        self.assertEqual(
+            [(s["scanned_as"], s["in_use"]) for s in seven["live"]["sequences"]],
+            [("7B", False), ("6B", True)],
+        )
+
+        # Moving it back to its own label undoes the move.
+        self.save({"sequence_id": accident, "field": "animal_id", "value": "6B"})
+        self.assertEqual(corrections.load(self.conn, DATE)["sequences"], {})
+        self.assertEqual(self.animals()[0]["live"]["weight"], 1054)
+
+    def test_changing_an_animal_id_moves_all_its_sequences(self):
+        self.wrong_label_day()
+        self.save({"field": "order", "value": ["7B", "6B"]})
+
+        self.save(*({"sequence_id": i, "field": "animal_id", "value": "8B"} for i in self.sequence_ids("6B")))
+
+        animals = self.animals()
+        self.assertEqual([a["animal_id"] for a in animals], ["7B", "8B"])
+        renamed = animals[1]
+        self.assertEqual(renamed["live"]["weights"], [1316, 1054])
+        # No scan of 8B's own label, so its offals aren't known.
+        self.assertIsNone(renamed["offals"])
+        self.assertFalse(renamed["live"]["offals_from_label"])
+
+        self.save({"animal_id": "8B", "field": "offals", "value": ["L"]})
+        self.assertEqual(self.animals()[1]["offals"], ["L"])
+
+    def test_chosen_sequence_gives_its_answers_and_weight(self):
+        self.wrong_label_day()
+        first = self.sequence_ids("6B")[0]
+
+        self.save({"animal_id": "6B", "field": "sequence", "value": first})
+
+        six = self.animals()[0]
+        self.assertEqual(six["live"]["weight"], 1316)
+        self.assertFalse(six["firearm"])
+        self.assertEqual([s["in_use"] for s in six["live"]["sequences"]], [True, False])
+
+    def test_bad_moves_save_nothing(self):
+        self.wrong_label_day()
+        six = self.sequence_ids("6B")
+
+        bad = [
+            {"sequence_id": 999, "field": "animal_id", "value": "7B"},
+            {"sequence_id": six[0], "field": "animal_id", "value": "7P"},
+            {"sequence_id": six[0], "field": "sex", "value": "Cow"},
+            {"animal_id": "7B", "field": "sequence", "value": six[0]},
+            {"animal_id": "7B", "field": "offals", "value": ["ZZ"]},
+        ]
+
+        for change in bad:
+            with self.subTest(change=change), self.assertRaises(corrections.Invalid):
+                self.save(change)
+
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM corrections").fetchone(), (0,))
 
     def test_editor_view(self):
         self.day()

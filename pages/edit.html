@@ -44,12 +44,18 @@
   #message { min-height: 1.5em; }
   #message.error { color: var(--danger); }
   #message.ok { color: var(--green); }
+  .sets { font-size: 0.85em; min-width: 17em; }
+  .set { padding: 0.15em 0.3em; margin-bottom: 0.2em; border-left: 3px solid #ddd; }
+  .set.in-use { border-left-color: var(--green); }
+  .set .when { font-weight: 600; }
+  .set button { margin-left: 0.3em; }
+  input.offals { width: 7em; }
   .legend span { display: inline-block; padding: 0 0.4em; margin-right: 0.75em; }
 </style>
 </head>
 <body>
 <h1>Scan Editor</h1>
-<p class="secondary-text">Fix a day's live animals by hand: their order of slaughter, live weight, firearm, dirty, +30 months, dairy and sex/type, or add an animal whose ID scan was missed. Scans themselves are never changed; corrections are saved beside them and every page (Weight Slip, USDA, matches) uses them. Hang tags are paired to live animals in this order, so after moving an animal, check its hang tags and yield once saved.</p>
+<p class="secondary-text">Fix a day's live animals by hand: their order of slaughter, live weight, firearm, dirty, +30 months, dairy, sex/type and offals, or add an animal whose ID scan was missed. Every scan of an animal's ID starts a scan set (its weight and answers). Under "Scan sets", pick which set an animal uses, or move a set scanned under the wrong label to the animal it belongs to; "Change ID" moves all of them. Offals always come from a scan of the animal's own label, never from a moved set. Scans themselves are never changed; corrections are saved beside them and every page (Weight Slip, USDA, matches) uses them. Hang tags are paired to live animals in this order, so after moving an animal, check its hang tags and yield once saved.</p>
 
 <form id="day">
   <label>Slaughter day <input type="date" id="date" required></label>
@@ -98,7 +104,25 @@
     return String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   }
 
+  // "L, H t" -> ["L", "H", "T"]; "none" or blank -> []. null if a code isn't known.
+  function offalCodes(text) {
+    const codes = text.toUpperCase().split(/[\s,]+/).filter((code) => code && code !== "NONE");
+    const unknown = codes.filter((code) => !(code in view.offal_names));
+    if (unknown.length) { message(`Unknown offal code ${unknown.join(", ")}. Use ${Object.keys(view.offal_names).join(", ")}.`, "error"); return null; }
+    return [...new Set(codes)];
+  }
+
+  function showOffals(codes) {
+    if (codes == null) return "";
+    return codes.length ? codes.join(", ") : "none";
+  }
+
+  function indianaTime(utc) {
+    return new Date(utc.replace(" ", "T") + "Z").toLocaleTimeString("en-US", { timeZone: "America/Indiana/Indianapolis", hour: "numeric", minute: "2-digit" });
+  }
+
   function showValue(field, value) {
+    if (field === "offals") return value == null ? "no offal list" : showOffals(value);
     if (value === null || value === undefined) return field === "weight" ? "none" : "not scanned";
     if (field === "weight") return `${value} lb`;
     if (typeof value === "boolean") return value ? "Yes" : "No";
@@ -194,11 +218,11 @@
   function render() {
     const steps = view.steps;
 
-    $("head").innerHTML = ["#", "Move", "Animal ID", "Live weight (lb)", ...steps.map((s) => s.label), "Hang tags", "Yield", "Notes", ""]
+    $("head").innerHTML = ["#", "Move", "Animal ID", "Live weight (lb)", ...steps.map((s) => s.label), "Offals", "Scan sets", "Hang tags", "Yield", "Notes", ""]
       .map((name) => `<th>${escapeHtml(name)}</th>`).join("");
 
     $("rows").innerHTML = rows.map((row, index) => rowHtml(row, index)).join("")
-      || `<tr><td colspan="${steps.length + 8}" class="secondary-text">No animals scanned on ${escapeHtml(view.date)}.</td></tr>`;
+      || `<tr><td colspan="${steps.length + 10}" class="secondary-text">No animals scanned on ${escapeHtml(view.date)}.</td></tr>`;
 
     const unmatched = view.unmatched_hang;
     $("unmatched").textContent = unmatched.length
@@ -251,6 +275,17 @@
         ${scannedNote(row, index, step)}</td>`;
     }).join("");
 
+    const offals = shownValue(row, "offals");
+    const offalNames = (offals || []).map((code) => view.offal_names[code] || code).join(", ");
+    const offalNote = !row.isNew && !row.offals_from_label && !("offals" in row.corrected) && !row.edits.offals
+      ? `<span class="note">Not from this animal's label: type them in</span>` : "";
+    const offalCell = `<td class="${cellClass(row, "offals")}">
+      <input class="offals" value="${escapeHtml(showOffals(offals))}" placeholder="${row.isNew || !row.offals_from_label ? "e.g. L, H" : "no list"}" data-index="${index}" data-field="offals" title="${escapeHtml(offalNames)}">
+      ${offalNote}${scannedNote(row, index, "offals")}</td>`;
+
+    const sets = row.isNew ? `<span class="secondary-text">none</span>` : (row.sequences.map((set) => setHtml(row, set)).join("") || `<span class="secondary-text">none, added by hand</span>`)
+      + (row.sequences.length ? `<button class="small" data-rename="${escapeHtml(row.animal_id)}">Change ID</button>` : "");
+
     const hang = row.isNew ? `<span class="secondary-text">after saving</span>`
       : row.hang.map((h) => `${escapeHtml(h.tag)} ${h.weight ?? "no weight"}`).join("<br>") || `<span class="secondary-text">none yet</span>`;
 
@@ -267,12 +302,78 @@
         <input type="number" min="0" step="0.5" value="${weight ?? ""}" data-index="${index}" data-field="weight">
         ${estimate}${scannedNote(row, index, "weight")}</td>
       ${stepCells}
+      ${offalCell}
+      <td class="sets">${sets}</td>
       <td>${hang}</td>
       <td>${row.yield != null ? `${row.yield}%` : ""}</td>
       <td class="qa">${row.qa.map(escapeHtml).join("<br>")}</td>
       <td>${row.added || row.isNew ? `<button class="small danger" data-remove="${index}">Remove</button>` : ""}</td>
     </tr>`;
   }
+
+  function setHtml(row, set) {
+    const applies = view.species_steps[row.species] || [];
+    const answers = applies.map((step) => {
+      const value = set.answers[step];
+      const label = view.steps.find((s) => s.step === step).label;
+      if (value == null) return `${label} —`;
+      return step === "sex" ? value : `${label} ${value ? "Yes" : "No"}`;
+    }).join(" · ");
+    const weight = set.weight == null ? "no weight" : `${set.weight} lb`;
+    const picked = set.in_use && "sequence" in row.corrected;
+    const moved = set.scanned_as !== row.animal_id;
+    const actions = [];
+    if (!set.in_use && row.sequences.length > 1) actions.push(`<button class="small" data-use="${set.id}" data-animal="${escapeHtml(row.animal_id)}">Use</button>`);
+    if (picked) actions.push(`<button class="link" data-use="" data-animal="${escapeHtml(row.animal_id)}">pick automatically</button>`);
+    actions.push(`<button class="small" data-move-set="${set.id}">Move to…</button>`);
+    if (moved) actions.push(`<button class="link" data-move-back="${set.id}" data-label="${escapeHtml(set.scanned_as)}">move back to ${escapeHtml(set.scanned_as)}</button>`);
+    return `<div class="set ${set.in_use ? "in-use" : ""}">
+      <span class="when">${indianaTime(set.recorded_at)}</span> · ${weight}${set.in_use ? ` · <strong>${picked ? "in use, picked by hand" : "in use"}</strong>` : ""}
+      ${moved ? `<br><span class="secondary-text">Scanned as ${escapeHtml(set.scanned_as)} (offals ${escapeHtml(showOffals(set.offals) || "no list")})</span>` : ""}
+      <br>${escapeHtml(answers)}<br>${actions.join("")}</div>`;
+  }
+
+  // Moving and picking scan sets save right away, since they change
+  // which animals there are.
+  async function saveNow(list, done) {
+    if (changes().length) { message("Save or drop your other changes first.", "error"); return; }
+    const response = await fetch("/corrections", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ date: view.date, changes: list }),
+    });
+    const data = await response.json();
+    if (!response.ok) { message(`Not saved: ${data.error}`, "error"); return; }
+    setView(data);
+    message(done, "ok");
+  }
+
+  function findSet(id) {
+    for (const row of rows) for (const set of row.sequences) if (set.id === id) return [row, set];
+  }
+
+  $("rows").addEventListener("click", (event) => {
+    const target = event.target.closest("button");
+    if (!target) return;
+    if (target.dataset.use !== undefined) {
+      const id = target.dataset.use ? Number(target.dataset.use) : null;
+      saveNow([{ animal_id: target.dataset.animal, field: "sequence", value: id }],
+        id ? `${target.dataset.animal} now uses the scan set from ${indianaTime(findSet(id)[1].recorded_at)}.` : `${target.dataset.animal} uses its most complete scan set again.`);
+    } else if (target.dataset.moveSet) {
+      const [row, set] = findSet(Number(target.dataset.moveSet));
+      const to = prompt(`Move the ${indianaTime(set.recorded_at)} scan set (${set.weight ?? "no"} lb) from ${row.animal_id} to which animal ID?\nIts weight and answers move; its offals stay with ${set.scanned_as}'s label.`);
+      if (!to) return;
+      saveNow([{ sequence_id: set.id, field: "animal_id", value: to.trim().toUpperCase() }], `Moved the ${indianaTime(set.recorded_at)} scan set to ${to.trim().toUpperCase()}.`);
+    } else if (target.dataset.moveBack) {
+      saveNow([{ sequence_id: Number(target.dataset.moveBack), field: "animal_id", value: null }], `Moved the scan set back to ${target.dataset.label}.`);
+    } else if (target.dataset.rename) {
+      const from = target.dataset.rename;
+      const row = rows.find((r) => r.animal_id === from);
+      const to = prompt(`Change ${from} to which animal ID?\nAll ${row.sequences.length} of its scan sets move. Its offals came from ${from}'s label, so type the right ones in afterwards.`);
+      if (!to) return;
+      saveNow(row.sequences.map((set) => ({ sequence_id: set.id, field: "animal_id", value: to.trim().toUpperCase() })), `${from} is now ${to.trim().toUpperCase()}. Check its offals.`);
+    }
+  });
 
   // ---------- events ----------
 
@@ -282,9 +383,17 @@
     const index = Number(target.dataset.index);
     const field = target.dataset.field;
     let value = target.value;
-    if (value === "") {
+    if (value === "" && field !== "offals") {
       // Blank means leave it as it was.
       delete rows[index].edits[field];
+      render();
+      return;
+    }
+    if (field === "offals") {
+      value = offalCodes(target.value);
+      if (value === null) { render(); return; }
+      if (JSON.stringify(value) === JSON.stringify(rows[index].offals)) { delete rows[index].edits.offals; render(); return; }
+      rows[index].edits.offals = { value };
       render();
       return;
     }
