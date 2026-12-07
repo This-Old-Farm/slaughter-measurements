@@ -719,6 +719,15 @@ class Handler(BaseHTTPRequestHandler):
         live_rows = [r for r in rows if r["station"] == "live"]
         hang_rows = [r for r in rows if r["station"] == "hang"]
 
+        # /display is read from across the room, so it leaves out the scan
+        # notes and shows only what the floor needs.
+        live_columns = ["Order", "Animal ID", "Weight", "Firearm", "+30", "Recorded At"]
+        if page != "display":
+            live_columns.append("Scans")
+        live_columns.append("Offals")
+        live_headers = "".join(f"<th>{html.escape(name)}</th>" for name in live_columns)
+        blank_cells = "<td></td>" * (len(live_columns) - 6)
+
         def parse_db_date(date_str):
             try:
                 # SQLite datetime('now') returns YYYY-MM-DD HH:MM:SS
@@ -735,7 +744,7 @@ class Handler(BaseHTTPRequestHandler):
             if last_live_time and current_time:
                 # In descending order, last_live_time is newer than current_time.
                 if (last_live_time - current_time).total_seconds() > 180:
-                    live_rows_list.append("<tr class='time-gap'><td colspan='7'></td></tr>")
+                    live_rows_list.append(f"<tr class='time-gap'><td colspan='{len(live_columns)}'></td></tr>")
 
             row_class = "even-row" if r["order_of_slaughter"] % 2 == 0 else ""
             live_rows_list.append(
@@ -743,10 +752,9 @@ class Handler(BaseHTTPRequestHandler):
                 f"<td>{r['order_of_slaughter']}</td>"
                 "<td></td>"
                 f"<td>{int(round(r['weight']))}</td>"
-                "<td></td>"
+                "<td></td><td></td>"
                 f"<td>{html.escape(format_indiana_time(current_time))}</td>"
-                "<td></td>"
-                "<td></td>"
+                f"{blank_cells}"
                 "</tr>"
             )
             if current_time:
@@ -839,6 +847,20 @@ class Handler(BaseHTTPRequestHandler):
             ".scan-flag td {"
             "background-color: #fff3cd;"
             "}"
+            # /display: larger type, and a firearm or +30 "Yes" stands out.
+            "@import url('https://fonts.googleapis.com/css2?family=Jost:wght@400;500;600&display=swap');"
+            "body.display{font-family:'Jost',system-ui,sans-serif;font-size:22px;color:#2c2c2c;margin:1em;}"
+            "body.display h1{font-size:1.4em;margin:0 0 0.5em;}"
+            "body.display h2{font-size:1.15em;margin:0 0 0.4em;}"
+            "body.display .tables-container{gap:1.5em;}"
+            "body.display .table-column{max-width:none;}"
+            "body.display .table-column:first-child{flex:2;}"
+            "body.display th,body.display td{padding:0.35em 0.6em;}"
+            "body.display th{background-color:#2c2c2c;}"
+            "body.display td:nth-child(3){font-weight:600;}"
+            ".no{color:#865f50;}"
+            ".yes{display:inline-block;padding:0.05em 0.5em;border-radius:4px;"
+            "font-weight:600;color:#fff;background:#b3261e;}"
             ".controls {"
             "margin-bottom: 2em;"
             "display: flex;"
@@ -847,22 +869,14 @@ class Handler(BaseHTTPRequestHandler):
             "}"
             "</style>"
             "</head>"
-            "<body>"
+            f"<body class='{page}'>"
             "<h1>Slaughter Measurements</h1>"
             f"{report_controls_html}"
             "<div class='tables-container'>"
             "<div class='table-column'>"
             "<h2>Live Station Scans</h2>"
             "<table>"
-            "<tr>"
-            "<th>Order</th>"
-            "<th>Animal ID</th>"
-            "<th>Weight</th>"
-            "<th>+30</th>"
-            "<th>Recorded At</th>"
-            "<th>Scans</th>"
-            "<th>Offals</th>"
-            "</tr>"
+            f"<tr>{live_headers}</tr>"
             "<tbody id='live-table-body'>"
             f"{live_rows_html}"
             "</tbody>"
@@ -911,6 +925,13 @@ class Handler(BaseHTTPRequestHandler):
             "    };"
             "    return new Intl.DateTimeFormat('en-US', options).format(date);"
             "}"
+            "function formatClock(utcString) {"
+            "    if (!utcString) return '';"
+            "    return new Intl.DateTimeFormat('en-US', {"
+            "        timeZone: 'America/Indiana/Indianapolis',"
+            "        hour: 'numeric', minute: '2-digit', hour12: true,"
+            "    }).format(new Date(utcString + 'Z'));"
+            "}"
             "function scanStatus(animalId, seq, count) {"
             "    const parts = [];"
             "    if (seq.scanned_as && seq.scanned_as !== animalId)"
@@ -933,10 +954,17 @@ class Handler(BaseHTTPRequestHandler):
             "    if (offals === null) return 'Not on label';"
             "    return offals.length ? offals.join(', ') : 'None';"
             "}"
+            "function yesNoText(value) {"
+            "    if (value === null || value === undefined) return '?';"
+            "    return value ? 'Yes' : 'No';"
+            "}"
             "function plus30Text(seq) {"
-            "    if (seq.species !== 'BEEF') return '';"
-            "    if (seq.over_30_months === null) return '?';"
-            "    return seq.over_30_months ? 'Yes' : 'No';"
+            "    return seq.species === 'BEEF' ? yesNoText(seq.over_30_months) : '';"
+            "}"
+            "function yesNoHtml(text) {"
+            "    if (text === 'Yes') return `<span class='yes'>YES</span>`;"
+            "    if (text === 'No') return `<span class='no'>No</span>`;"
+            "    return escapeHtml(text);"
             "}"
             "function liveScanRows(data, matches) {"
             "    const statuses = {};"
@@ -947,6 +975,7 @@ class Handler(BaseHTTPRequestHandler):
             "            const scans = {"
             "                animalId: animal.animal_id,"
             "                order: animal.order,"
+            "                firearm: yesNoText(seq.firearm),"
             "                plus30: plus30Text(seq),"
             "                text: scanStatus(animal.animal_id, seq, sequences.length),"
             "                flagged: !seq.in_use || seq.missing.length > 0,"
@@ -980,6 +1009,7 @@ class Handler(BaseHTTPRequestHandler):
             "            const hangTableBody = document.getElementById('hang-table-body');"
             "            liveTableBody.innerHTML = '';"
             "            hangTableBody.innerHTML = '';"
+            "            const showScans = page !== 'display';"
             "            const liveRows = liveScanRows(data, matches);"
             "            const hangRows = data.filter(r => r.station === 'hang');"
             "            let lastLiveTime = null;"
@@ -988,7 +1018,7 @@ class Handler(BaseHTTPRequestHandler):
             "                if (lastLiveTime && (lastLiveTime - currentTime) > 180000) {"
             "                    const gapRow = document.createElement('tr');"
             "                    gapRow.className = 'time-gap';"
-            "                    gapRow.innerHTML = `<td colspan='7'></td>`;"
+            "                    gapRow.innerHTML = `<td colspan='${showScans ? 8 : 7}'></td>`;"
             "                    liveTableBody.appendChild(gapRow);"
             "                }"
             "                const row = document.createElement('tr');"
@@ -1000,10 +1030,15 @@ class Handler(BaseHTTPRequestHandler):
             "                const scans = r.scans ? escapeHtml(r.scans.text) : '';"
             "                const offals = r.scans ? escapeHtml(r.scans.offals) : '';"
             "                const animalId = r.scans ? escapeHtml(r.scans.animalId) : '';"
-            "                const plus30 = r.scans ? r.scans.plus30 : '';"
+            "                const firearm = r.scans ? yesNoHtml(r.scans.firearm) : '';"
+            "                const plus30 = r.scans ? yesNoHtml(r.scans.plus30) : '';"
+            "                const recorded = page === 'display'"
+            "                    ? formatClock(r.recorded_at) : formatIndianaTime(r.recorded_at);"
             "                row.innerHTML = `<td>${r.order_of_slaughter}</td><td>${animalId}</td>`"
-            "                    + `<td>${r.weight}${estimateHtml(r.scans)}</td><td>${plus30}</td>`"
-            "                    + `<td>${formatIndianaTime(r.recorded_at)}</td><td>${scans}</td>`"
+            "                    + `<td>${r.weight}${estimateHtml(r.scans)}</td>`"
+            "                    + `<td>${firearm}</td><td>${plus30}</td>`"
+            "                    + `<td>${recorded}</td>`"
+            "                    + (showScans ? `<td>${scans}</td>` : '')"
             "                    + `<td>${offals}</td>`;"
             "                liveTableBody.appendChild(row);"
             "                lastLiveTime = currentTime;"
@@ -1023,7 +1058,8 @@ class Handler(BaseHTTPRequestHandler):
             "                    row.className = 'row-pair-colored';"
             "                }"
             "                row.innerHTML = `<td>${r.order_of_slaughter}</td><td>${escapeHtml(carcassId(r.scan_code))}</td>`"
-            "                    + `<td>${r.weight}</td><td>${formatIndianaTime(r.recorded_at)}</td>`;"
+            "                    + `<td>${r.weight}</td><td>${page === 'display'"
+            "                        ? formatClock(r.recorded_at) : formatIndianaTime(r.recorded_at)}</td>`;"
             "                hangTableBody.appendChild(row);"
             "                lastHangTime = currentTime;"
             "            });"
@@ -1049,13 +1085,14 @@ class Handler(BaseHTTPRequestHandler):
             "            const liveRows = result.liveRows;"
             "            const hangRows = result.data.filter(r => r.station === 'hang');"
             "            const liveSheet = [["
-            "                'Order', 'Animal ID', 'Weight', 'Estimate with blood', '+30',"
+            "                'Order', 'Animal ID', 'Weight', 'Estimate with blood', 'Firearm', '+30',"
             "                'Recorded At', 'Scans',"
             "                'Offals',"
             "            ]];"
             "            liveRows.forEach(r => liveSheet.push(["
             "                r.order_of_slaughter, r.scans ? r.scans.animalId : '', r.weight,"
-            "                estimateCell(r.scans), r.scans ? r.scans.plus30 : '',"
+            "                estimateCell(r.scans), r.scans ? r.scans.firearm : '',"
+            "                r.scans ? r.scans.plus30 : '',"
             "                formatIndianaTime(r.recorded_at),"
             "                r.scans ? r.scans.text : '',"
             "                r.scans ? r.scans.offals : '',"
