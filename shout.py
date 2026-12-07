@@ -790,7 +790,15 @@ class Handler(BaseHTTPRequestHandler):
                 <div class="controls">
                     <label for="report-date">Select Date:</label>
                     <input type="date" id="report-date">
-                    <button id="export-btn">Export to Excel</button>
+                </div>
+                <div class="controls">
+                    <span>Export to Excel</span>
+                    <label for="export-from">From</label>
+                    <input type="date" id="export-from">
+                    <label for="export-to">To</label>
+                    <input type="date" id="export-to">
+                    <button id="export-btn">Export</button>
+                    <span id="export-message" role="status"></span>
                 </div>
             """
 
@@ -1083,44 +1091,20 @@ class Handler(BaseHTTPRequestHandler):
             "if (page === 'report') {"
             "    const dateInput = document.getElementById('report-date');"
             "    const exportBtn = document.getElementById('export-btn');"
+            "    const exportFrom = document.getElementById('export-from');"
+            "    const exportTo = document.getElementById('export-to');"
             "    dateInput.value = new Intl.DateTimeFormat('en-CA', {"
             "        timeZone: 'America/Indiana/Indianapolis'"
             "    }).format(new Date());"
             "    dateInput.addEventListener('change', () => {"
             "        const date = dateInput.value;"
+            "        exportFrom.value = date;"
+            "        exportTo.value = date;"
             "        updateTables(`/get?date=${date}`, `/matches?date=${date}`);"
             "    });"
-            "    exportBtn.addEventListener('click', () => {"
-            "        const date = dateInput.value;"
-            "        updateTables(`/get?date=${date}`, `/matches?date=${date}`).then(result => {"
-            "            if (!result) return;"
-            "            const liveRows = result.liveRows;"
-            "            const hangRows = result.data.filter(r => r.station === 'hang');"
-            "            const liveSheet = [["
-            "                'Order', 'Animal ID', 'Weight', 'Estimate with blood', 'Firearm', '+30',"
-            "                'Recorded At', 'Scans',"
-            "                'Offals',"
-            "            ]];"
-            "            liveRows.forEach(r => liveSheet.push(["
-            "                r.order_of_slaughter, r.scans ? r.scans.animalId : '', r.weight,"
-            "                estimateCell(r.scans), r.scans ? r.scans.firearm : '',"
-            "                r.scans ? r.scans.plus30 : '',"
-            "                formatIndianaTime(r.recorded_at),"
-            "                r.scans ? r.scans.text : '',"
-            "                r.scans ? r.scans.offals : '',"
-            "            ]));"
-            "            const hangSheet = [['Order', 'Carcass ID', 'Weight', 'Recorded At']];"
-            "            hangRows.forEach(r => hangSheet.push(["
-            "                r.order_of_slaughter, carcassId(r.scan_code), r.weight, formatIndianaTime(r.recorded_at),"
-            "            ]));"
-            "            const wb = XLSX.utils.book_new();"
-            "            const wsLive = XLSX.utils.aoa_to_sheet(liveSheet);"
-            "            const wsHang = XLSX.utils.aoa_to_sheet(hangSheet);"
-            "            XLSX.utils.book_append_sheet(wb, wsLive, 'Live Scans');"
-            "            XLSX.utils.book_append_sheet(wb, wsHang, 'Hang Scans');"
-            "            XLSX.writeFile(wb, `slaughter_report_${date}.xlsx`);"
-            "        });"
-            "    });"
+            "    exportFrom.value = dateInput.value;"
+            "    exportTo.value = dateInput.value;"
+            "    exportBtn.addEventListener('click', () => exportRange(exportFrom.value, exportTo.value));"
             "    setupTableTools('live-table-body');"
             "    setupTableTools('hang-table-body');"
             "    updateTables(`/get?date=${dateInput.value}`, `/matches?date=${dateInput.value}`);"
@@ -1138,8 +1122,85 @@ class Handler(BaseHTTPRequestHandler):
 # /report's tables sort when a column heading is clicked (again to
 # reverse) and filter by the text typed under each heading. The breaks
 # between gaps in scanning only make sense in time order, so they hide
-# while a table is sorted or filtered. The Excel export is not affected.
+# while a table is sorted or filtered. The Excel export is not affected:
+# it takes every scan from each day in its From-To range, read a day at a
+# time from /get and /matches, with the date in a first column.
 REPORT_TABLE_TOOLS = """
+const MAX_EXPORT_DAYS = 366;
+function datesBetween(from, to) {
+    const dates = [];
+    const day = new Date(from + 'T00:00:00Z');
+    const last = new Date(to + 'T00:00:00Z');
+    while (day <= last && dates.length <= MAX_EXPORT_DAYS) {
+        dates.push(day.toISOString().slice(0, 10));
+        day.setUTCDate(day.getUTCDate() + 1);
+    }
+    return dates;
+}
+async function exportRange(from, to) {
+    const message = document.getElementById('export-message');
+    const button = document.getElementById('export-btn');
+    if (!from || !to) {
+        message.textContent = 'Pick both dates.';
+        return;
+    }
+    if (from > to) {
+        message.textContent = 'The From date is after the To date.';
+        return;
+    }
+    const dates = datesBetween(from, to);
+    if (dates.length > MAX_EXPORT_DAYS) {
+        message.textContent = `Pick at most ${MAX_EXPORT_DAYS} days.`;
+        return;
+    }
+    button.disabled = true;
+    const liveSheet = [[
+        'Date', 'Order', 'Animal ID', 'Weight', 'Estimate with blood', 'Firearm', '+30',
+        'Recorded At', 'Scans', 'Offals',
+    ]];
+    const hangSheet = [['Date', 'Order', 'Carcass ID', 'Weight', 'Recorded At']];
+    try {
+        /* Newest day first, like the rows within a day. */
+        for (const [i, date] of dates.reverse().entries()) {
+            message.textContent = `Reading ${date} (${i + 1} of ${dates.length})…`;
+            const [data, matches] = await Promise.all([
+                fetch(`/get?date=${date}`).then(response => {
+                    if (!response.ok) throw new Error(`no scans for ${date}`);
+                    return response.json();
+                }),
+                fetch(`/matches?date=${date}`)
+                    .then(response => response.json())
+                    .catch(() => ({animals: []})),
+            ]);
+            liveScanRows(data, matches).forEach(r => liveSheet.push([
+                date, r.order_of_slaughter, r.scans ? r.scans.animalId : '', r.weight,
+                estimateCell(r.scans), r.scans ? r.scans.firearm : '',
+                r.scans ? r.scans.plus30 : '',
+                formatIndianaTime(r.recorded_at),
+                r.scans ? r.scans.text : '',
+                r.scans ? r.scans.offals : '',
+            ]));
+            data.filter(r => r.station === 'hang').forEach(r => hangSheet.push([
+                date, r.order_of_slaughter, carcassId(r.scan_code), r.weight,
+                formatIndianaTime(r.recorded_at),
+            ]));
+        }
+        if (liveSheet.length === 1 && hangSheet.length === 1) {
+            message.textContent = 'No scans on those days.';
+            return;
+        }
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(liveSheet), 'Live Scans');
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(hangSheet), 'Hang Scans');
+        const name = from === to ? from : `${from}_to_${to}`;
+        XLSX.writeFile(wb, `slaughter_report_${name}.xlsx`);
+        message.textContent = `Exported ${liveSheet.length - 1} live and ${hangSheet.length - 1} hang scans.`;
+    } catch (error) {
+        message.textContent = `Export failed: ${error.message}`;
+    } finally {
+        button.disabled = false;
+    }
+}
 const tableTools = {};
 function setupTableTools(bodyId) {
     const body = document.getElementById(bodyId);
