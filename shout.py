@@ -863,6 +863,11 @@ class Handler(BaseHTTPRequestHandler):
             ".no{color:#865f50;}"
             ".yes{display:inline-block;padding:0.05em 0.5em;border-radius:4px;"
             "font-weight:600;color:#fff;background:#b3261e;}"
+            "th.sortable{cursor:pointer;user-select:none;}"
+            "th.sorted-asc::after{content:' \\25B2';}"
+            "th.sorted-desc::after{content:' \\25BC';}"
+            ".filter-row td{padding:0.25em;background:#eee;}"
+            ".filter-row input{width:100%;box-sizing:border-box;font:inherit;min-width:4em;}"
             ".controls {"
             "margin-bottom: 2em;"
             "display: flex;"
@@ -1042,7 +1047,7 @@ class Handler(BaseHTTPRequestHandler):
             "                row.innerHTML = `<td>${r.order_of_slaughter}</td><td>${animalId}</td>`"
             "                    + `<td>${r.weight}${estimateHtml(r.scans)}</td>`"
             "                    + `<td>${firearm}</td><td>${plus30}</td>`"
-            "                    + `<td>${recorded}</td>`"
+            "                    + `<td data-sort='${r.recorded_at}'>${recorded}</td>`"
             "                    + (showScans ? `<td>${scans}</td>` : '')"
             "                    + `<td>${offals}</td>`;"
             "                liveTableBody.appendChild(row);"
@@ -1063,16 +1068,18 @@ class Handler(BaseHTTPRequestHandler):
             "                    row.className = 'row-pair-colored';"
             "                }"
             "                row.innerHTML = `<td>${r.order_of_slaughter}</td><td>${escapeHtml(carcassId(r.scan_code))}</td>`"
-            "                    + `<td>${r.weight}</td><td>${page === 'display'"
+            "                    + `<td>${r.weight}</td><td data-sort='${r.recorded_at}'>${page === 'display'"
             "                        ? formatClock(r.recorded_at) : formatIndianaTime(r.recorded_at)}</td>`;"
             "                hangTableBody.appendChild(row);"
             "                lastHangTime = currentTime;"
             "            });"
+            "            if (typeof applyTableTools === 'function') applyTableTools();"
             "            return {data: data, liveRows: liveRows};"
             "        })"
             "        .catch(error => console.error('Error fetching measurements:', error));"
             "}"
-            "const page = '" + page + "';"
+            + (REPORT_TABLE_TOOLS if page == "report" else "")
+            + "const page = '" + page + "';"
             "if (page === 'report') {"
             "    const dateInput = document.getElementById('report-date');"
             "    const exportBtn = document.getElementById('export-btn');"
@@ -1114,6 +1121,8 @@ class Handler(BaseHTTPRequestHandler):
             "            XLSX.writeFile(wb, `slaughter_report_${date}.xlsx`);"
             "        });"
             "    });"
+            "    setupTableTools('live-table-body');"
+            "    setupTableTools('hang-table-body');"
             "    updateTables(`/get?date=${dateInput.value}`, `/matches?date=${dateInput.value}`);"
             "} else {"
             "    const initialUrl = page === 'display' ? '/get?today=true' : '/get';"
@@ -1124,6 +1133,84 @@ class Handler(BaseHTTPRequestHandler):
             "</body>"
             "</html>"
         )
+
+
+# /report's tables sort when a column heading is clicked (again to
+# reverse) and filter by the text typed under each heading. The breaks
+# between gaps in scanning only make sense in time order, so they hide
+# while a table is sorted or filtered. The Excel export is not affected.
+REPORT_TABLE_TOOLS = """
+const tableTools = {};
+function setupTableTools(bodyId) {
+    const body = document.getElementById(bodyId);
+    const headerRow = body.closest('table').rows[0];
+    const state = {column: null, ascending: true, filters: []};
+    tableTools[bodyId] = state;
+    const filterRow = document.createElement('tr');
+    filterRow.className = 'filter-row';
+    [...headerRow.cells].forEach((th, i) => {
+        th.classList.add('sortable');
+        th.title = 'Click to sort';
+        th.addEventListener('click', () => {
+            if (state.column === i) {
+                state.ascending = !state.ascending;
+            } else {
+                state.column = i;
+                state.ascending = true;
+            }
+            applyTableTools();
+        });
+        const cell = document.createElement('td');
+        const input = document.createElement('input');
+        input.type = 'search';
+        input.placeholder = 'Filter';
+        input.setAttribute('aria-label', 'Filter ' + th.textContent);
+        input.addEventListener('input', () => {
+            state.filters[i] = input.value.trim().toLowerCase();
+            applyTableTools();
+        });
+        cell.appendChild(input);
+        filterRow.appendChild(cell);
+    });
+    headerRow.after(filterRow);
+}
+function sortValue(row, column) {
+    const cell = row.cells[column];
+    if (!cell) return '';
+    const value = cell.dataset.sort !== undefined ? cell.dataset.sort : cell.textContent.trim();
+    return value === '—' ? '' : value;
+}
+function applyTableTools() {
+    Object.entries(tableTools).forEach(([bodyId, state]) => {
+        const body = document.getElementById(bodyId);
+        const headers = [...body.closest('table').rows[0].cells];
+        const rows = [...body.rows];
+        const dataRows = rows.filter(row => !row.classList.contains('time-gap'));
+        const filtering = state.filters.some(filter => filter);
+        rows.forEach(row => {
+            if (row.classList.contains('time-gap')) {
+                row.hidden = filtering || state.column !== null;
+                return;
+            }
+            row.hidden = !state.filters.every((filter, i) =>
+                !filter || (row.cells[i] ? row.cells[i].textContent.toLowerCase().includes(filter) : false));
+        });
+        headers.forEach((th, i) => {
+            th.classList.toggle('sorted-asc', state.column === i && state.ascending);
+            th.classList.toggle('sorted-desc', state.column === i && !state.ascending);
+        });
+        if (state.column === null) return;
+        const direction = state.ascending ? 1 : -1;
+        dataRows.sort((a, b) => {
+            const x = sortValue(a, state.column);
+            const y = sortValue(b, state.column);
+            if (x === '' || y === '') return (x === '') - (y === '');
+            return direction * x.localeCompare(y, undefined, {numeric: true, sensitivity: 'base'});
+        });
+        dataRows.forEach(row => body.appendChild(row));
+    });
+}
+"""
 
 
 # ============================================================
