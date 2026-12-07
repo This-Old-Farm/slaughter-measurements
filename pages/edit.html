@@ -397,7 +397,7 @@
       ${offalNote}${scannedNote(row, index, "offals")}</td>`;
 
     const target = renameTarget(row);
-    const sets = row.isNew ? `<span class="secondary-text">none</span>` : (row.sequences.map((set) => setHtml(row, set, !!target)).join("") || `<span class="secondary-text">none, added by hand</span>`)
+    const sets = row.isNew ? `<span class="secondary-text">none</span>` : (setsHtml(row, !!target) || `<span class="secondary-text">none, added by hand</span>`)
       + (row.sequences.length ? idSelect(`data-rename="${escapeHtml(row.animal_id)}"`, "Change ID…", row.species, row.animal_id, false) : "");
 
     const hang = row.isNew ? `<span class="secondary-text">after saving</span>`
@@ -426,7 +426,52 @@
     </tr>`;
   }
 
-  function setHtml(row, set, renaming) {
+  // Where a scan set will belong once saved.
+  function setOwner(set, row) {
+    if (!(set.id in moves)) return row.animal_id;
+    return moves[set.id] ?? set.scanned_as;
+  }
+
+  // A row's scan sets as they'll be once saved: its own that stay, the
+  // ones leaving (still shown, marked), and the ones arriving.
+  function previewSets(row) {
+    const own = (row.sequences || []).map((set) => ({ set, from: row, leaving: setOwner(set, row) !== row.animal_id }));
+    const arriving = rows.filter((other) => other !== row).flatMap((other) =>
+      (other.sequences || []).filter((set) => setOwner(set, other) === row.animal_id).map((set) => ({ set, from: other, arriving: true })));
+    return own.concat(arriving);
+  }
+
+  // Which set the animal will use once saved: the one picked here, or
+  // the one picked before if it stays, or else the most complete
+  // (the newest on a tie), the same way the server picks.
+  function previewInUse(row, staying) {
+    if (!staying.length) return null;
+    const has = (id) => staying.some(({ set }) => set.id === id);
+    if (row.animal_id in uses && uses[row.animal_id] !== null && has(uses[row.animal_id])) return uses[row.animal_id];
+    const picked = (row.sequences || []).find((set) => set.in_use && "sequence" in row.corrected);
+    if (!(row.animal_id in uses) && picked && has(picked.id)) return picked.id;
+    const applies = view.species_steps[row.species] || [];
+    const missing = (set) => applies.filter((step) => set.answers[step] == null).length;
+    return staying.map(({ set }) => set).sort((a, b) => missing(a) - missing(b) || b.id - a.id)[0].id;
+  }
+
+  // Whether the in-use set will be one picked by hand.
+  function previewPicked(row, inUse) {
+    if (row.animal_id in uses) return uses[row.animal_id] === inUse;
+    return (row.sequences || []).some((set) => set.id === inUse && set.in_use && "sequence" in row.corrected);
+  }
+
+  function setsHtml(row, renaming) {
+    const entries = previewSets(row);
+    const staying = entries.filter((entry) => !entry.leaving);
+    const inUse = renaming ? null : previewInUse(row, staying);
+    const picked = previewPicked(row, inUse);
+    const changing = staying.length !== (row.sequences || []).length || entries.some((entry) => entry.arriving)
+      || (row.sequences || []).some((set) => set.in_use !== (set.id === inUse));
+    return entries.map((entry) => setHtml(row, entry, { renaming, inUse, picked, choosable: staying.length > 1, changing })).join("");
+  }
+
+  function setHtml(row, { set, from, leaving, arriving }, { renaming, inUse, picked, choosable, changing }) {
     const applies = view.species_steps[row.species] || [];
     const answers = applies.map((step) => {
       const value = set.answers[step];
@@ -435,23 +480,28 @@
       return step === "sex" ? value : `${label} ${value ? "Yes" : "No"}`;
     }).join(" · ");
     const weight = set.weight == null ? "no weight" : `${set.weight} lb`;
-    const picked = set.in_use && "sequence" in row.corrected;
-    const moved = set.scanned_as !== row.animal_id;
-    const pendingMove = set.id in moves && !renaming;
-    const pendingUse = row.animal_id in uses && (uses[row.animal_id] === set.id || (uses[row.animal_id] === null && picked));
+    const usedNow = !leaving && set.id === inUse;
+    const scannedElsewhere = set.scanned_as !== row.animal_id;
 
     let pending = "";
-    if (pendingMove) pending = moves[set.id] ? `Will move to ${moves[set.id]} when saved` : `Will move back to ${set.scanned_as} when saved`;
-    else if (pendingUse) pending = uses[row.animal_id] ? "Will be used when saved" : "Will be picked automatically when saved";
+    if (leaving && !renaming) pending = moves[set.id] ? `Will move to ${moves[set.id]} when saved` : `Will move back to ${set.scanned_as} when saved`;
+    else if (arriving) pending = `Arriving from ${from.animal_id} when saved`;
+
+    let status = "";
+    if (usedNow) status = `${changing ? "will be " : ""}in use${picked ? ", picked by hand" : ""}`;
 
     const actions = [];
-    if (!set.in_use && row.sequences.length > 1 && uses[row.animal_id] !== set.id) actions.push(`<button class="small" data-use="${set.id}" data-animal="${escapeHtml(row.animal_id)}">Use</button>`);
-    if (picked && !(row.animal_id in uses)) actions.push(`<button class="link" data-use="" data-animal="${escapeHtml(row.animal_id)}">pick automatically</button>`);
-    actions.push(idSelect(`data-move-set="${set.id}"`, "Move to…", row.species, row.animal_id, true));
-    if (moved && !(set.id in moves)) actions.push(`<button class="link" data-move-back="${set.id}">move back to ${escapeHtml(set.scanned_as)}</button>`);
-    return `<div class="set ${set.in_use ? "in-use" : ""} ${pending ? "unsaved" : ""}">
-      <span class="when">${indianaTime(set.recorded_at)}</span> · ${weight}${set.in_use ? ` · <strong>${picked ? "in use, picked by hand" : "in use"}</strong>` : ""}
-      ${moved ? `<br><span class="secondary-text">Scanned as ${escapeHtml(set.scanned_as)} (offals ${escapeHtml(showOffals(set.offals) || "no list")})</span>` : ""}
+    if (!leaving && !usedNow && choosable && !renaming) actions.push(`<button class="small" data-use="${set.id}" data-animal="${escapeHtml(row.animal_id)}">Use</button>`);
+    if (usedNow && picked) actions.push(`<button class="link" data-use="" data-animal="${escapeHtml(row.animal_id)}">pick automatically</button>`);
+    if (!arriving) {
+      actions.push(idSelect(`data-move-set="${set.id}"`, "Move to…", row.species, row.animal_id, true));
+      if (scannedElsewhere && !(set.id in moves)) actions.push(`<button class="link" data-move-back="${set.id}">move back to ${escapeHtml(set.scanned_as)}</button>`);
+    }
+    if (arriving || (leaving && !renaming)) actions.push(`<button class="link" data-cancel-move="${set.id}">cancel move</button>`);
+
+    return `<div class="set ${usedNow ? "in-use" : ""} ${pending || (changing && usedNow) ? "unsaved" : ""}" ${leaving && !renaming ? 'style="opacity:0.6"' : ""}>
+      <span class="when">${indianaTime(set.recorded_at)}</span> · ${weight}${status ? ` · <strong>${status}</strong>` : ""}
+      ${scannedElsewhere ? `<br><span class="secondary-text">Scanned as ${escapeHtml(set.scanned_as)} (offals ${escapeHtml(showOffals(set.offals) || "no list")})</span>` : ""}
       <br>${escapeHtml(answers)}
       ${pending ? `<span class="pending-note">${escapeHtml(pending)}</span>` : ""}
       <br>${actions.join("")}</div>`;
@@ -556,6 +606,9 @@
       render();
     } else if (target.dataset.moveBack) {
       moves[Number(target.dataset.moveBack)] = null;
+      render();
+    } else if (target.dataset.cancelMove) {
+      delete moves[Number(target.dataset.cancelMove)];
       render();
     }
   });
