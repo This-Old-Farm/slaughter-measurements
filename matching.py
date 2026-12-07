@@ -2,8 +2,12 @@
 Match live station animals to hang station tags.
 
 This is a prototype that may move to lapis, so it only reads the
-measurements and animal_details tables and nothing else in this
-repository depends on how it works.
+measurements, animal_details and corrections tables and nothing else
+in this repository depends on how it works.
+
+Hand corrections from the /edit page (see corrections.py) are applied
+to the live animals before matching: their order, values, and animals
+added because their ID was never scanned.
 
 Animals are matched to hang tags by order: the nth animal scanned at
 the live station owns the next hang tags in the order they were first
@@ -26,6 +30,7 @@ pairing is visible rather than silently accepted:
   weigh close to the same
 """
 
+import corrections
 import local_time
 import scan_sequence
 
@@ -325,8 +330,14 @@ def match(live_scans, hang_scans):
                 f"using entry {in_use[0]['entry']}"
             )
 
-        if in_use and in_use[0]["missing"]:
-            qa.append(f"live scan sequence missing {', '.join(in_use[0]['missing'])}")
+        # From the animal's values after corrections, so a step filled
+        # in by hand isn't missing.
+        missing = [
+            step for step in scan_sequence.STEPS.get(live["species"], []) if live[step] is None
+        ]
+
+        if live["sequences"] and missing:
+            qa.append(f"live scan sequence missing {', '.join(missing)}")
 
         # Only cows can be dairy, so another sex marked dairy is likely a
         # wrong scan. It's saved as scanned and only flagged here (#76).
@@ -386,6 +397,10 @@ def match(live_scans, hang_scans):
                 "dairy": live["dairy"],
                 "sex": live["sex"],
                 "offals": live["offals"],
+                # Fields corrected by hand, each with its scanned value.
+                "corrected": live.get("corrected", {}),
+                # Added by hand because the animal ID was never scanned.
+                "added": live.get("added", False),
                 "live": live,
                 "hang": hang,
                 "complete": complete,
@@ -400,11 +415,19 @@ def match(live_scans, hang_scans):
     }
 
 
+def live_animals(conn, date):
+    """
+    The live animals of an Indiana date (YYYY-MM-DD), with the day's
+    hand corrections applied, in slaughter order.
+    """
+    return corrections.apply(load_scans(conn, "live", date), corrections.load(conn, date))
+
+
 def match_day(conn, date):
     """
     Match every live and hang scan recorded on an Indiana date (YYYY-MM-DD).
     """
     return match(
-        load_scans(conn, "live", date),
+        live_animals(conn, date),
         load_scans(conn, "hang", date),
     )

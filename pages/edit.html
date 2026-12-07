@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scan Editor</title>
+<style>
+  @import url("https://fonts.googleapis.com/css2?family=Jost:wght@400;500;600&display=swap");
+  :root {
+    --green: #6f7e67;
+    --black: #2c2c2c;
+    --brown: #865f50;
+    --action: #4b9b4f;
+    --action-border: #009b07;
+    --danger: #b3261e;
+  }
+  body { font-family: "Jost", system-ui, sans-serif; color: var(--black); margin: 1em; }
+  h1 { margin: 0 0 0.25em; }
+  .secondary-text { color: var(--brown); }
+  button {
+    font: inherit; padding: 0.5em 1em; background: #fff; color: var(--black);
+    border: 1px solid var(--black); border-radius: 4px; cursor: pointer;
+  }
+  button.primary { background: var(--action); border-color: var(--action-border); color: #fff; }
+  button.primary:disabled { opacity: 0.45; cursor: default; }
+  button.danger { color: var(--danger); border-color: var(--danger); }
+  button.small { padding: 0.1em 0.5em; font-size: 0.85em; }
+  button.link { border: none; padding: 0; background: none; color: var(--brown); text-decoration: underline; font-size: 0.85em; }
+  input, select { font: inherit; padding: 0.2em 0.3em; }
+  input[type=number] { width: 6em; }
+  form, .actions { display: flex; gap: 0.75em; align-items: center; flex-wrap: wrap; margin: 0.75em 0; }
+  .actions { position: sticky; top: 0; background: #fff; padding: 0.5em 0; z-index: 1; border-bottom: 1px solid #ddd; }
+  table { border-collapse: collapse; }
+  th, td { padding: 0.3em 0.5em; border-bottom: 1px solid #ddd; text-align: left; vertical-align: top; }
+  th { font-weight: 600; white-space: nowrap; }
+  td.order { font-weight: 600; text-align: right; }
+  td.move { white-space: nowrap; }
+  td.na { background: #f4f4f4; }
+  td.corrected { background: #eef1ec; }
+  td.unsaved { outline: 2px solid var(--action); outline-offset: -2px; }
+  tr.added td.id { color: var(--green); }
+  .note { display: block; color: var(--brown); font-size: 0.85em; white-space: nowrap; }
+  .qa { color: var(--brown); font-size: 0.9em; max-width: 22em; }
+  #message { min-height: 1.5em; }
+  #message.error { color: var(--danger); }
+  #message.ok { color: var(--green); }
+  .legend span { display: inline-block; padding: 0 0.4em; margin-right: 0.75em; }
+</style>
+</head>
+<body>
+<h1>Scan Editor</h1>
+<p class="secondary-text">Fix a day's live animals by hand: their order of slaughter, live weight, firearm, dirty, +30 months, dairy and sex/type, or add an animal whose ID scan was missed. Scans themselves are never changed; corrections are saved beside them and every page (Weight Slip, USDA, matches) uses them. Hang tags are paired to live animals in this order, so after moving an animal, check its hang tags and yield once saved.</p>
+
+<form id="day">
+  <label>Slaughter day <input type="date" id="date" required></label>
+  <button type="submit">Show</button>
+</form>
+
+<div class="actions">
+  <button class="primary" id="save" disabled>Save changes</button>
+  <span id="pending" class="secondary-text"></span>
+  <button id="reset-order" hidden>Go back to scan order</button>
+  <span id="message"></span>
+</div>
+
+<p class="legend secondary-text">
+  <span style="background:#eef1ec">Corrected by hand</span>
+  <span style="outline:2px solid var(--action); outline-offset:-2px">Not saved yet</span>
+  <span style="background:#f4f4f4">Doesn't apply to this species</span>
+</p>
+
+<table>
+  <thead><tr id="head"></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<p id="unmatched" class="secondary-text"></p>
+
+<h2>Add a missed animal</h2>
+<form id="add">
+  <label>Animal ID <input id="add-id" placeholder="e.g. 2191B" required></label>
+  <label>Order of slaughter <input id="add-at" type="number" min="1" step="1"></label>
+  <button type="submit">Add</button>
+  <span class="secondary-text">Leave the order blank to put it last. Then fill in its weight and answers, and save.</span>
+</form>
+
+<script>
+  const YES_NO = ["firearm", "dirty", "over_30_months", "dairy"];
+  const SPECIES_NAMES = { BEEF: "Beef", PORK: "Hog", LAMB: "Lamb/goat" };
+  const SPECIES_LETTERS = { B: "BEEF", P: "PORK", L: "LAMB" };
+
+  let view = null;     // the day as last saved, from the server
+  let rows = [];       // rows in the order shown, with unsaved edits
+  let removed = [];    // saved hand-added animals marked for removal
+
+  const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(text) {
+    return String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  }
+
+  function showValue(field, value) {
+    if (value === null || value === undefined) return field === "weight" ? "none" : "not scanned";
+    if (field === "weight") return `${value} lb`;
+    if (typeof value === "boolean") return value ? "Yes" : "No";
+    return value;
+  }
+
+  // ---------- loading ----------
+
+  async function load(date) {
+    const response = await fetch(`/edit_data?date=${encodeURIComponent(date)}`);
+    const data = await response.json();
+    if (!response.ok) { message(data.error, "error"); return; }
+    setView(data);
+    history.replaceState(null, "", `/edit?date=${data.date}`);
+  }
+
+  function setView(data) {
+    view = data;
+    $("date").value = data.date;
+    rows = data.animals.map((animal) => ({ ...animal, ...animal.answers, edits: {}, isNew: false }));
+    removed = [];
+    render();
+  }
+
+  // ---------- what would be saved ----------
+
+  function serverOrder() {
+    return view.animals.map((animal) => animal.animal_id);
+  }
+
+  function currentOrder() {
+    return rows.map((row) => row.animal_id);
+  }
+
+  function orderChanged() {
+    const kept = serverOrder().filter((id) => !removed.includes(id));
+    const expected = kept.concat(rows.filter((row) => row.isNew).map((row) => row.animal_id));
+    return JSON.stringify(expected) !== JSON.stringify(currentOrder());
+  }
+
+  function changes() {
+    const list = [];
+    for (const row of rows) {
+      if (row.isNew) list.push({ animal_id: row.animal_id, field: "added", value: true });
+      for (const [field, edit] of Object.entries(row.edits)) {
+        list.push({ animal_id: row.animal_id, field, value: edit.revert ? null : edit.value });
+      }
+    }
+    for (const id of removed) list.push({ animal_id: id, field: "added", value: null });
+    if (orderChanged()) list.push({ field: "order", value: currentOrder() });
+    return list;
+  }
+
+  // ---------- editing ----------
+
+  function edit(index, field, value) {
+    const row = rows[index];
+    if (value === row[field] && !row.edits[field]?.revert) delete row.edits[field];
+    else row.edits[field] = { value };
+    render();
+  }
+
+  function revert(index, field) {
+    rows[index].edits[field] = { revert: true };
+    render();
+  }
+
+  function move(index, by) {
+    const to = index + by;
+    if (to < 0 || to >= rows.length) return;
+    [rows[index], rows[to]] = [rows[to], rows[index]];
+    render();
+  }
+
+  function remove(index) {
+    const row = rows[index];
+    const label = row.isNew ? `Take ${row.animal_id} off the list?` : `Remove ${row.animal_id}, added by hand, from ${view.date}?`;
+    if (!confirm(label)) return;
+    if (!row.isNew) removed.push(row.animal_id);
+    rows.splice(index, 1);
+    render();
+  }
+
+  function shownValue(row, field) {
+    const edit = row.edits[field];
+    if (!edit) return row[field];
+    if (edit.revert) return row.corrected[field];
+    return edit.value;
+  }
+
+  // ---------- drawing ----------
+
+  function render() {
+    const steps = view.steps;
+
+    $("head").innerHTML = ["#", "Move", "Animal ID", "Live weight (lb)", ...steps.map((s) => s.label), "Hang tags", "Yield", "Notes", ""]
+      .map((name) => `<th>${escapeHtml(name)}</th>`).join("");
+
+    $("rows").innerHTML = rows.map((row, index) => rowHtml(row, index)).join("")
+      || `<tr><td colspan="${steps.length + 8}" class="secondary-text">No animals scanned on ${escapeHtml(view.date)}.</td></tr>`;
+
+    const unmatched = view.unmatched_hang;
+    $("unmatched").textContent = unmatched.length
+      ? `Hang tags not paired with a live animal: ${unmatched.map((h) => `${h.tag} (${h.weight ?? "no weight"})`).join(", ")}. An animal whose ID scan was missed can be added below.`
+      : "";
+
+    const count = changes().length;
+    $("save").disabled = count === 0;
+    $("pending").textContent = count ? `${count} unsaved change${count === 1 ? "" : "s"}` : "";
+    $("reset-order").hidden = !view.order_corrected;
+  }
+
+  function cellClass(row, field) {
+    const classes = [];
+    const edit = row.edits[field];
+    if (edit) classes.push("unsaved");
+    const corrected = field in row.corrected && !edit?.revert;
+    if (corrected || (edit && !edit.revert)) classes.push("corrected");
+    return classes.join(" ");
+  }
+
+  function scannedNote(row, index, field) {
+    if (row.isNew || row.added) return "";
+    if (!(field in row.corrected) || row.edits[field]?.revert) return "";
+    return `<span class="note">Scanned: ${escapeHtml(showValue(field, row.corrected[field]))}
+      <button class="link" data-revert="${index}" data-field="${field}">use scanned</button></span>`;
+  }
+
+  function rowHtml(row, index) {
+    const applies = view.species_steps[row.species] || [];
+    const moved = !row.isNew && view.animals[index]?.animal_id !== row.animal_id;
+
+    const weight = shownValue(row, "weight");
+    const estimate = row.estimated_weight != null && !row.edits.weight
+      ? `<span class="note">≈ ${row.estimated_weight} with blood</span>` : "";
+
+    const stepCells = view.steps.map(({ step }) => {
+      if (!applies.includes(step)) return `<td class="na"></td>`;
+      const value = shownValue(row, step);
+      let options;
+      if (step === "sex") {
+        options = (value == null ? [`<option value="">not scanned</option>`] : [])
+          .concat(view.sex_names[row.species].map((name) => `<option ${name === value ? "selected" : ""}>${escapeHtml(name)}</option>`));
+      } else {
+        options = (value == null ? [`<option value="">not scanned</option>`] : [])
+          .concat([["true", "Yes"], ["false", "No"]].map(([v, label]) => `<option value="${v}" ${String(value) === v ? "selected" : ""}>${label}</option>`));
+      }
+      return `<td class="${cellClass(row, step)}">
+        <select data-index="${index}" data-field="${step}">${options.join("")}</select>
+        ${scannedNote(row, index, step)}</td>`;
+    }).join("");
+
+    const hang = row.isNew ? `<span class="secondary-text">after saving</span>`
+      : row.hang.map((h) => `${escapeHtml(h.tag)} ${h.weight ?? "no weight"}`).join("<br>") || `<span class="secondary-text">none yet</span>`;
+
+    const added = row.isNew ? "Added, not saved yet" : row.added ? "Added by hand" : "";
+
+    return `<tr class="${row.added || row.isNew ? "added" : ""}">
+      <td class="order ${moved ? "unsaved" : ""}">${index + 1}</td>
+      <td class="move">
+        <button class="small" data-move="${index}" data-by="-1" ${index === 0 ? "disabled" : ""} title="Move up">▲</button>
+        <button class="small" data-move="${index}" data-by="1" ${index === rows.length - 1 ? "disabled" : ""} title="Move down">▼</button>
+      </td>
+      <td class="id">${escapeHtml(row.animal_id)}<span class="note">${SPECIES_NAMES[row.species] || "species not known"}${added ? ` · ${added}` : ""}</span></td>
+      <td class="${cellClass(row, "weight")}">
+        <input type="number" min="0" step="0.5" value="${weight ?? ""}" data-index="${index}" data-field="weight">
+        ${estimate}${scannedNote(row, index, "weight")}</td>
+      ${stepCells}
+      <td>${hang}</td>
+      <td>${row.yield != null ? `${row.yield}%` : ""}</td>
+      <td class="qa">${row.qa.map(escapeHtml).join("<br>")}</td>
+      <td>${row.added || row.isNew ? `<button class="small danger" data-remove="${index}">Remove</button>` : ""}</td>
+    </tr>`;
+  }
+
+  // ---------- events ----------
+
+  $("rows").addEventListener("change", (event) => {
+    const target = event.target;
+    if (!target.dataset.field) return;
+    const index = Number(target.dataset.index);
+    const field = target.dataset.field;
+    let value = target.value;
+    if (value === "") {
+      // Blank means leave it as it was.
+      delete rows[index].edits[field];
+      render();
+      return;
+    }
+    if (field === "weight") value = Number(value);
+    else if (YES_NO.includes(field)) value = value === "true";
+    edit(index, field, value);
+  });
+
+  $("rows").addEventListener("click", (event) => {
+    const target = event.target;
+    if (target.dataset.move) move(Number(target.dataset.move), Number(target.dataset.by));
+    else if (target.dataset.revert) revert(Number(target.dataset.revert), target.dataset.field);
+    else if (target.dataset.remove) remove(Number(target.dataset.remove));
+  });
+
+  $("add").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const id = $("add-id").value.trim().toUpperCase();
+    const species = SPECIES_LETTERS[id.slice(-1)];
+    if (!species) { message(`${id || "That"} isn't an animal ID: it must end in B, P, or L.`, "error"); return; }
+    if (rows.some((row) => row.animal_id === id)) { message(`${id} is already on ${view.date}.`, "error"); return; }
+
+    const at = Number($("add-at").value);
+    const index = at >= 1 && at <= rows.length ? at - 1 : rows.length;
+    const answers = Object.fromEntries((view.species_steps[species] || []).map((step) => [step, null]));
+    rows.splice(index, 0, {
+      animal_id: id, species, added: false, isNew: true, weight: null, estimated_weight: null,
+      ...answers, answers, corrected: {}, hang: [], yield: null, qa: [], edits: {},
+    });
+    $("add-id").value = "";
+    $("add-at").value = "";
+    message(`${id} added at #${index + 1}. Fill in its weight and answers, then save.`, "ok");
+    render();
+  });
+
+  $("save").addEventListener("click", async () => {
+    const list = changes();
+    if (!list.length) return;
+    $("save").disabled = true;
+    const response = await fetch("/corrections", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ date: view.date, changes: list }),
+    });
+    const data = await response.json();
+    if (!response.ok) { message(`Not saved: ${data.error}`, "error"); render(); return; }
+    setView(data);
+    message(`Saved ${list.length} change${list.length === 1 ? "" : "s"}. Hang tags are paired in this order now.`, "ok");
+  });
+
+  $("reset-order").addEventListener("click", async () => {
+    if (changes().length && !confirm("Drop your unsaved changes and go back to scan order?")) return;
+    const response = await fetch("/corrections", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ date: view.date, changes: [{ field: "order", value: null }] }),
+    });
+    const data = await response.json();
+    if (!response.ok) { message(`Not saved: ${data.error}`, "error"); return; }
+    setView(data);
+    message("Back to scan order.", "ok");
+  });
+
+  $("day").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (view && changes().length && !confirm("Drop your unsaved changes?")) return;
+    message("");
+    load($("date").value);
+  });
+
+  window.addEventListener("beforeunload", (event) => {
+    if (view && changes().length) event.preventDefault();
+  });
+
+  function message(text, kind) {
+    $("message").textContent = text || "";
+    $("message").className = kind || "";
+  }
+
+  load(new URLSearchParams(location.search).get("date") || new Date().toLocaleDateString("en-CA", { timeZone: "America/Indiana/Indianapolis" }));
+</script>
+</body>
+</html>
