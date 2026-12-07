@@ -24,6 +24,7 @@
   button.primary { background: var(--action); border-color: var(--action-border); color: #fff; }
   button.primary:disabled { opacity: 0.45; cursor: default; }
   button.danger { color: var(--danger); border-color: var(--danger); }
+  select.small { font-size: 0.85em; padding: 0.1em; margin-left: 0.3em; }
   button.small { padding: 0.1em 0.5em; font-size: 0.85em; }
   button.link { border: none; padding: 0; background: none; color: var(--brown); text-decoration: underline; font-size: 0.85em; }
   input, select { font: inherit; padding: 0.2em 0.3em; }
@@ -83,7 +84,8 @@
 
 <h2>Add a missed animal</h2>
 <form id="add">
-  <label>Animal ID <input id="add-id" placeholder="e.g. 2191B" required></label>
+  <label>Animal ID <input id="add-id" placeholder="e.g. 2191B" list="unscanned-ids" required></label>
+  <datalist id="unscanned-ids"></datalist>
   <label>Order of slaughter <input id="add-at" type="number" min="1" step="1"></label>
   <button type="submit">Add</button>
   <span class="secondary-text">Leave the order blank to put it last. Then fill in its weight and answers, and save.</span>
@@ -233,6 +235,9 @@
     $("save").disabled = count === 0;
     $("pending").textContent = count ? `${count} unsaved change${count === 1 ? "" : "s"}` : "";
     $("reset-order").hidden = !view.order_corrected;
+    $("unscanned-ids").innerHTML = ["BEEF", "PORK", "LAMB"]
+      .filter((species) => rows.some((row) => row.species === species))
+      .flatMap(unscannedIds).map((id) => `<option value="${id}">`).join("");
   }
 
   function cellClass(row, field) {
@@ -284,7 +289,7 @@
       ${offalNote}${scannedNote(row, index, "offals")}</td>`;
 
     const sets = row.isNew ? `<span class="secondary-text">none</span>` : (row.sequences.map((set) => setHtml(row, set)).join("") || `<span class="secondary-text">none, added by hand</span>`)
-      + (row.sequences.length ? `<button class="small" data-rename="${escapeHtml(row.animal_id)}">Change ID</button>` : "");
+      + (row.sequences.length ? idSelect(`data-rename="${escapeHtml(row.animal_id)}"`, "Change ID…", row.species, row.animal_id, false) : "");
 
     const hang = row.isNew ? `<span class="secondary-text">after saving</span>`
       : row.hang.map((h) => `${escapeHtml(h.tag)} ${h.weight ?? "no weight"}`).join("<br>") || `<span class="secondary-text">none yet</span>`;
@@ -325,7 +330,7 @@
     const actions = [];
     if (!set.in_use && row.sequences.length > 1) actions.push(`<button class="small" data-use="${set.id}" data-animal="${escapeHtml(row.animal_id)}">Use</button>`);
     if (picked) actions.push(`<button class="link" data-use="" data-animal="${escapeHtml(row.animal_id)}">pick automatically</button>`);
-    actions.push(`<button class="small" data-move-set="${set.id}">Move to…</button>`);
+    actions.push(idSelect(`data-move-set="${set.id}"`, "Move to…", row.species, row.animal_id, true));
     if (moved) actions.push(`<button class="link" data-move-back="${set.id}" data-label="${escapeHtml(set.scanned_as)}">move back to ${escapeHtml(set.scanned_as)}</button>`);
     return `<div class="set ${set.in_use ? "in-use" : ""}">
       <span class="when">${indianaTime(set.recorded_at)}</span> · ${weight}${set.in_use ? ` · <strong>${picked ? "in use, picked by hand" : "in use"}</strong>` : ""}
@@ -348,6 +353,65 @@
     message(done, "ok");
   }
 
+  // The number an animal ID starts with ("2286B" -> 2286), or null.
+  function animalNumber(id) {
+    const found = /^\d+/.exec(id);
+    return found ? Number(found[0]) : null;
+  }
+
+  // IDs between the day's first and last animal numbers that nobody
+  // has yet, for a species: the likely right ID for a wrong scan.
+  function unscannedIds(species) {
+    const letter = Object.keys(SPECIES_LETTERS).find((l) => SPECIES_LETTERS[l] === species);
+    const numbers = rows.map((row) => animalNumber(row.animal_id)).filter((n) => n !== null);
+    if (!numbers.length || !letter) return [];
+    const taken = new Set(numbers);
+    const ids = [];
+    for (let n = Math.min(...numbers); n <= Math.max(...numbers); n++) if (!taken.has(n)) ids.push(`${n}${letter}`);
+    return ids;
+  }
+
+  // A dropdown of animal IDs to move scan sets to. withAnimals lists the
+  // day's other animals of the species too, by order of slaughter.
+  function idSelect(attribute, label, species, current, withAnimals) {
+    const option = (id, text) => `<option value="${escapeHtml(id)}">${escapeHtml(text)}</option>`;
+    const animals = withAnimals
+      ? rows.map((row, index) => [row, index]).filter(([row]) => row.species === species && row.animal_id !== current && !row.isNew)
+          .map(([row, index]) => option(row.animal_id, `#${index + 1} ${row.animal_id}`)).join("")
+      : "";
+    const unscanned = unscannedIds(species).map((id) => option(id, id)).join("");
+    return `<select class="small" ${attribute}>
+      <option value="">${label}</option>
+      ${animals ? `<optgroup label="Animals scanned today">${animals}</optgroup>` : ""}
+      ${unscanned ? `<optgroup label="Not scanned today">${unscanned}</optgroup>` : ""}
+      <option value="other">Other ID…</option>
+    </select>`;
+  }
+
+  // The chosen ID from a move dropdown, asking for one for "Other ID…".
+  function chosenId(select, question) {
+    let id = select.value;
+    select.value = "";
+    if (id === "other") id = prompt(question) || "";
+    return id.trim().toUpperCase();
+  }
+
+  $("rows").addEventListener("change", (event) => {
+    const target = event.target;
+    if (target.dataset.moveSet) {
+      const [row, set] = findSet(Number(target.dataset.moveSet));
+      const to = chosenId(target, `Move the ${indianaTime(set.recorded_at)} scan set (${set.weight ?? "no"} lb) from ${row.animal_id} to which animal ID?`);
+      if (!to) return;
+      saveNow([{ sequence_id: set.id, field: "animal_id", value: to }], `Moved the ${indianaTime(set.recorded_at)} scan set from ${row.animal_id} to ${to}. Its offals stay with ${set.scanned_as}'s label.`);
+    } else if (target.dataset.rename) {
+      const from = target.dataset.rename;
+      const row = rows.find((r) => r.animal_id === from);
+      const to = chosenId(target, `Change ${from} to which animal ID?`);
+      if (!to) return;
+      saveNow(row.sequences.map((set) => ({ sequence_id: set.id, field: "animal_id", value: to })), `${from} is now ${to}. Its offals came from ${from}'s label, so check them.`);
+    }
+  });
+
   function findSet(id) {
     for (const row of rows) for (const set of row.sequences) if (set.id === id) return [row, set];
   }
@@ -359,19 +423,8 @@
       const id = target.dataset.use ? Number(target.dataset.use) : null;
       saveNow([{ animal_id: target.dataset.animal, field: "sequence", value: id }],
         id ? `${target.dataset.animal} now uses the scan set from ${indianaTime(findSet(id)[1].recorded_at)}.` : `${target.dataset.animal} uses its most complete scan set again.`);
-    } else if (target.dataset.moveSet) {
-      const [row, set] = findSet(Number(target.dataset.moveSet));
-      const to = prompt(`Move the ${indianaTime(set.recorded_at)} scan set (${set.weight ?? "no"} lb) from ${row.animal_id} to which animal ID?\nIts weight and answers move; its offals stay with ${set.scanned_as}'s label.`);
-      if (!to) return;
-      saveNow([{ sequence_id: set.id, field: "animal_id", value: to.trim().toUpperCase() }], `Moved the ${indianaTime(set.recorded_at)} scan set to ${to.trim().toUpperCase()}.`);
     } else if (target.dataset.moveBack) {
       saveNow([{ sequence_id: Number(target.dataset.moveBack), field: "animal_id", value: null }], `Moved the scan set back to ${target.dataset.label}.`);
-    } else if (target.dataset.rename) {
-      const from = target.dataset.rename;
-      const row = rows.find((r) => r.animal_id === from);
-      const to = prompt(`Change ${from} to which animal ID?\nAll ${row.sequences.length} of its scan sets move. Its offals came from ${from}'s label, so type the right ones in afterwards.`);
-      if (!to) return;
-      saveNow(row.sequences.map((set) => ({ sequence_id: set.id, field: "animal_id", value: to.trim().toUpperCase() })), `${from} is now ${to.trim().toUpperCase()}. Check its offals.`);
     }
   });
 
