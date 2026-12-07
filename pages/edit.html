@@ -1,0 +1,688 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scan Editor</title>
+<style>
+  @import url("https://fonts.googleapis.com/css2?family=Jost:wght@400;500;600&display=swap");
+  :root {
+    --green: #6f7e67;
+    --black: #2c2c2c;
+    --brown: #865f50;
+    --action: #4b9b4f;
+    --action-border: #009b07;
+    --danger: #b3261e;
+  }
+  body { font-family: "Jost", system-ui, sans-serif; color: var(--black); margin: 1em; }
+  h1 { margin: 0 0 0.25em; }
+  .secondary-text { color: var(--brown); }
+  button {
+    font: inherit; padding: 0.5em 1em; background: #fff; color: var(--black);
+    border: 1px solid var(--black); border-radius: 4px; cursor: pointer;
+  }
+  button.primary { background: var(--action); border-color: var(--action-border); color: #fff; }
+  button.primary:disabled { opacity: 0.45; cursor: default; }
+  button.danger { color: var(--danger); border-color: var(--danger); }
+  select.small { font-size: 0.85em; padding: 0.1em; margin-left: 0.3em; }
+  button.small { padding: 0.1em 0.5em; font-size: 0.85em; }
+  button.link { border: none; padding: 0; background: none; color: var(--brown); text-decoration: underline; font-size: 0.85em; }
+  input, select { font: inherit; padding: 0.2em 0.3em; }
+  input[type=number] { width: 6em; }
+  form, .actions { display: flex; gap: 0.75em; align-items: center; flex-wrap: wrap; margin: 0.75em 0; }
+  .actions { position: sticky; top: 0; background: #fff; padding: 0.5em 0; z-index: 1; border-bottom: 1px solid #ddd; }
+  table { border-collapse: collapse; }
+  th, td { padding: 0.3em 0.5em; border-bottom: 1px solid #ddd; text-align: left; vertical-align: top; }
+  th { font-weight: 600; white-space: nowrap; }
+  td.order { font-weight: 600; text-align: right; }
+  td.move { white-space: nowrap; }
+  td.na { background: #f4f4f4; }
+  td.corrected { background: #eef1ec; }
+  td.unsaved { outline: 2px solid var(--action); outline-offset: -2px; }
+  tr.added td.id { color: var(--green); }
+  .note { display: block; color: var(--brown); font-size: 0.85em; white-space: nowrap; }
+  .qa { color: var(--brown); font-size: 0.9em; max-width: 22em; }
+  #message { min-height: 1.5em; }
+  #message.error { color: var(--danger); }
+  #message.ok { color: var(--green); }
+  .sets { font-size: 0.85em; min-width: 17em; }
+  .set { padding: 0.15em 0.3em; margin-bottom: 0.2em; border-left: 3px solid #ddd; }
+  .set.in-use { border-left-color: var(--green); }
+  .set .when { font-weight: 600; }
+  .set button { margin-left: 0.3em; }
+  input.offals { width: 7em; }
+  #pending-box { border: 2px solid var(--action); border-radius: 4px; padding: 0.5em 1em; margin: 0.5em 0 1em; }
+  #pending-box h2 { font-size: 1.1em; margin: 0.2em 0 0.4em; }
+  #pending-box ol { margin: 0 0 0.5em; padding-left: 1.5em; }
+  #pending-box li { margin: 0.15em 0; }
+  #pending-box li button { margin-left: 0.6em; }
+  .set.unsaved { outline: 2px solid var(--action); outline-offset: -1px; }
+  .pending-note { display: block; color: var(--action-border); font-weight: 600; font-size: 0.85em; }
+  .legend span { display: inline-block; padding: 0 0.4em; margin-right: 0.75em; }
+</style>
+</head>
+<body>
+<h1>Scan Editor</h1>
+<p class="secondary-text">Fix a day's live animals by hand: their order of slaughter, live weight, firearm, dirty, +30 months, dairy, sex/type and offals, or add an animal whose ID scan was missed. Every scan of an animal's ID starts a scan set (its weight and answers). Under "Scan sets", pick which set an animal uses, or move a set scanned under the wrong label to the animal it belongs to; "Change ID" moves all of them. Nothing is applied until you press Save changes: every change waits in the list at the top, where it can be undone. Offals always come from a scan of the animal's own label, never from a moved set. Scans themselves are never changed; corrections are saved beside them and every page (Weight Slip, USDA, matches) uses them. Hang tags are paired to live animals in this order, so after moving an animal, check its hang tags and yield once saved.</p>
+
+<form id="day">
+  <label>Slaughter day <input type="date" id="date" required></label>
+  <button type="submit">Show</button>
+</form>
+
+<div class="actions">
+  <button class="primary" id="save" disabled>Save changes</button>
+  <span id="pending" class="secondary-text"></span>
+  <button id="reset-order" hidden>Go back to scan order</button>
+  <span id="message"></span>
+</div>
+
+<div id="pending-box" hidden>
+  <h2>Changes not saved yet</h2>
+  <ol id="pending-list"></ol>
+  <button id="drop-all">Drop all changes</button>
+</div>
+
+<p class="legend secondary-text">
+  <span style="background:#eef1ec">Corrected by hand</span>
+  <span style="outline:2px solid var(--action); outline-offset:-2px">Not saved yet</span>
+  <span style="background:#f4f4f4">Doesn't apply to this species</span>
+</p>
+
+<table>
+  <thead><tr id="head"></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<p id="unmatched" class="secondary-text"></p>
+
+<h2>Add a missed animal</h2>
+<form id="add">
+  <label>Animal ID <input id="add-id" placeholder="e.g. 2191B" list="unscanned-ids" required></label>
+  <datalist id="unscanned-ids"></datalist>
+  <label>Order of slaughter <input id="add-at" type="number" min="1" step="1"></label>
+  <button type="submit">Add</button>
+  <span class="secondary-text">Leave the order blank to put it last. Then fill in its weight and answers, and save.</span>
+</form>
+
+<script>
+  const YES_NO = ["firearm", "dirty", "over_30_months", "dairy"];
+  const SPECIES_NAMES = { BEEF: "Beef", PORK: "Hog", LAMB: "Lamb/goat" };
+  const SPECIES_LETTERS = { B: "BEEF", P: "PORK", L: "LAMB" };
+  const FIELD_LABELS = { weight: "Live weight", offals: "Offals" };
+
+  // Nothing here reaches the server until Save changes.
+  let view = null;      // the day as last saved, from the server
+  let rows = [];        // rows in the order shown, with unsaved edits
+  let removed = [];     // saved hand-added animals to remove: {row, index}
+  let moves = {};       // scan set id -> animal ID to move it to (null: back to its label)
+  let uses = {};        // animal ID -> scan set id to use (null: pick automatically)
+  let resetOrder = false;
+  let pendingItems = [];
+
+  const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(text) {
+    return String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  }
+
+  // "L, H t" -> ["L", "H", "T"]; "none" or blank -> []. null if a code isn't known.
+  function offalCodes(text) {
+    const codes = text.toUpperCase().split(/[\s,]+/).filter((code) => code && code !== "NONE");
+    const unknown = codes.filter((code) => !(code in view.offal_names));
+    if (unknown.length) { message(`Unknown offal code ${unknown.join(", ")}. Use ${Object.keys(view.offal_names).join(", ")}.`, "error"); return null; }
+    return [...new Set(codes)];
+  }
+
+  function showOffals(codes) {
+    if (codes == null) return "";
+    return codes.length ? codes.join(", ") : "none";
+  }
+
+  function indianaTime(utc) {
+    return new Date(utc.replace(" ", "T") + "Z").toLocaleTimeString("en-US", { timeZone: "America/Indiana/Indianapolis", hour: "numeric", minute: "2-digit" });
+  }
+
+  function showValue(field, value) {
+    if (field === "offals") return value == null ? "no offal list" : showOffals(value);
+    if (value === null || value === undefined) return field === "weight" ? "none" : "not scanned";
+    if (field === "weight") return `${value} lb`;
+    if (typeof value === "boolean") return value ? "Yes" : "No";
+    return value;
+  }
+
+  function fieldLabel(field) {
+    return FIELD_LABELS[field] || view.steps.find((s) => s.step === field).label;
+  }
+
+  function setLabel(set) {
+    return `the ${indianaTime(set.recorded_at)} scan set (${set.weight == null ? "no weight" : `${set.weight} lb`})`;
+  }
+
+  // ---------- loading ----------
+
+  async function load(date) {
+    const response = await fetch(`/edit_data?date=${encodeURIComponent(date)}`);
+    const data = await response.json();
+    if (!response.ok) { message(data.error, "error"); return; }
+    setView(data);
+    history.replaceState(null, "", `/edit?date=${data.date}`);
+  }
+
+  function setView(data) {
+    view = data;
+    $("date").value = data.date;
+    rows = data.animals.map((animal) => ({ ...animal, ...animal.answers, edits: {}, isNew: false }));
+    removed = [];
+    moves = {};
+    uses = {};
+    resetOrder = false;
+    render();
+  }
+
+  // ---------- what would be saved ----------
+
+  // The ID every scan set of a row is about to move to, if they all
+  // move to the same one: a change of ID.
+  function renameTarget(row) {
+    if (row.isNew || !row.sequences.length) return null;
+    const targets = new Set(row.sequences.map((set) => (set.id in moves ? moves[set.id] : undefined)));
+    if (targets.size !== 1) return null;
+    const [target] = targets;
+    return target && target !== row.animal_id ? target : null;
+  }
+
+  function finalId(row) {
+    return renameTarget(row) || row.animal_id;
+  }
+
+  function serverIndex(id) {
+    return view.animals.findIndex((animal) => animal.animal_id === id);
+  }
+
+  function orderChanged() {
+    const removedIds = removed.map((r) => r.row.animal_id);
+    const kept = view.animals.map((animal) => animal.animal_id).filter((id) => !removedIds.includes(id));
+    const expected = kept.concat(rows.filter((row) => row.isNew).map((row) => row.animal_id));
+    return JSON.stringify(expected) !== JSON.stringify(rows.map((row) => row.animal_id));
+  }
+
+  function changes() {
+    const list = [];
+    for (const [id, target] of Object.entries(moves)) list.push({ sequence_id: Number(id), field: "animal_id", value: target });
+    for (const row of rows) {
+      const id = finalId(row);
+      if (row.isNew) list.push({ animal_id: id, field: "added", value: true });
+      for (const [field, edit] of Object.entries(row.edits)) list.push({ animal_id: id, field, value: edit.revert ? null : edit.value });
+      if (row.animal_id in uses) list.push({ animal_id: id, field: "sequence", value: uses[row.animal_id] });
+    }
+    for (const { row } of removed) list.push({ animal_id: row.animal_id, field: "added", value: null });
+    if (resetOrder) list.push({ field: "order", value: null });
+    else if (orderChanged()) list.push({ field: "order", value: rows.map(finalId) });
+    return list;
+  }
+
+  // The pending changes as sentences, each with a way to undo it.
+  function describe() {
+    const items = [];
+    if (resetOrder) items.push({ text: "Go back to scan order", undo: () => { resetOrder = false; } });
+    else if (orderChanged()) {
+      const shifts = rows.map((row, index) => [row, index])
+        .filter(([row, index]) => !row.isNew && serverIndex(row.animal_id) !== index)
+        .map(([row, index]) => `${row.animal_id} #${serverIndex(row.animal_id) + 1} → #${index + 1}`);
+      if (shifts.length) items.push({ text: `Order of slaughter: ${shifts.join(", ")}`, undo: restoreOrder });
+    }
+    rows.forEach((row) => {
+      if (row.isNew) items.push({ text: `Add ${row.animal_id} (${SPECIES_NAMES[row.species]}) at #${rows.indexOf(row) + 1}`, undo: () => rows.splice(rows.indexOf(row), 1) });
+      const target = renameTarget(row);
+      if (target) items.push({
+        text: `Change ${row.animal_id} to ${target} (${row.sequences.length} scan set${row.sequences.length === 1 ? "" : "s"}; check its offals after)`,
+        undo: () => row.sequences.forEach((set) => delete moves[set.id]),
+      });
+      else row.sequences?.forEach((set) => {
+        if (!(set.id in moves)) return;
+        const to = moves[set.id];
+        items.push({
+          text: to ? `Move ${setLabel(set)} from ${row.animal_id} to ${to}` : `Move ${setLabel(set)} from ${row.animal_id} back to ${set.scanned_as}`,
+          undo: () => delete moves[set.id],
+        });
+      });
+      const name = target ? `${row.animal_id} (to be ${target})` : row.animal_id;
+      for (const [field, edit] of Object.entries(row.edits)) {
+        const from = showValue(field, row[field]);
+        items.push({
+          text: edit.revert
+            ? `${name}: ${fieldLabel(field)} back to what was scanned (${showValue(field, row.corrected[field])})`
+            : `${name}: ${fieldLabel(field)} ${row.isNew ? "" : `${from} → `}${showValue(field, edit.value)}`,
+          undo: () => delete row.edits[field],
+        });
+      }
+      if (row.animal_id in uses) {
+        const id = uses[row.animal_id];
+        items.push({
+          text: id ? `${name}: use ${setLabel(findSet(id)[1])}` : `${name}: pick its scan set automatically again`,
+          undo: () => delete uses[row.animal_id],
+        });
+      }
+    });
+    removed.forEach((entry) => items.push({
+      text: `Remove ${entry.row.animal_id} (added by hand)`,
+      undo: () => { removed.splice(removed.indexOf(entry), 1); rows.splice(Math.min(entry.index, rows.length), 0, entry.row); },
+    }));
+    return items;
+  }
+
+  // ---------- editing ----------
+
+  function edit(index, field, value) {
+    const row = rows[index];
+    if (value === row[field] && !row.edits[field]?.revert) delete row.edits[field];
+    else row.edits[field] = { value };
+    render();
+  }
+
+  function revert(index, field) {
+    rows[index].edits[field] = { revert: true };
+    render();
+  }
+
+  function move(index, by) {
+    const to = index + by;
+    if (to < 0 || to >= rows.length) return;
+    [rows[index], rows[to]] = [rows[to], rows[index]];
+    resetOrder = false;
+    render();
+  }
+
+  // The saved order, with animals added but not saved yet kept where they are.
+  function restoreOrder() {
+    const fresh = rows.filter((row) => row.isNew).map((row) => [row, rows.indexOf(row)]);
+    rows = rows.filter((row) => !row.isNew).sort((a, b) => serverIndex(a.animal_id) - serverIndex(b.animal_id));
+    fresh.forEach(([row, index]) => rows.splice(Math.min(index, rows.length), 0, row));
+  }
+
+  function remove(index) {
+    const row = rows[index];
+    if (!row.isNew) removed.push({ row, index });
+    rows.splice(index, 1);
+    render();
+  }
+
+  function shownValue(row, field) {
+    const edit = row.edits[field];
+    if (!edit) return row[field];
+    if (edit.revert) return row.corrected[field];
+    return edit.value;
+  }
+
+  function findSet(id) {
+    for (const row of rows) for (const set of row.sequences || []) if (set.id === id) return [row, set];
+    return [null, null];
+  }
+
+  // ---------- drawing ----------
+
+  function render() {
+    const steps = view.steps;
+
+    $("head").innerHTML = ["#", "Move", "Animal ID", "Live weight (lb)", ...steps.map((s) => s.label), "Offals", "Scan sets", "Hang tags", "Yield", "Notes", ""]
+      .map((name) => `<th>${escapeHtml(name)}</th>`).join("");
+
+    $("rows").innerHTML = rows.map((row, index) => rowHtml(row, index)).join("")
+      || `<tr><td colspan="${steps.length + 10}" class="secondary-text">No animals scanned on ${escapeHtml(view.date)}.</td></tr>`;
+
+    const unmatched = view.unmatched_hang;
+    $("unmatched").textContent = unmatched.length
+      ? `Hang tags not paired with a live animal: ${unmatched.map((h) => `${h.tag} (${h.weight ?? "no weight"})`).join(", ")}. An animal whose ID scan was missed can be added below.`
+      : "";
+
+    pendingItems = describe();
+    const count = pendingItems.length;
+    $("save").disabled = count === 0;
+    $("pending").textContent = count ? `${count} change${count === 1 ? "" : "s"} not saved yet` : "";
+    $("pending-box").hidden = count === 0;
+    $("pending-list").innerHTML = pendingItems
+      .map((item, index) => `<li>${escapeHtml(item.text)}<button class="link" data-undo="${index}">undo</button></li>`).join("");
+    $("reset-order").hidden = !view.order_corrected || resetOrder;
+    $("unscanned-ids").innerHTML = ["BEEF", "PORK", "LAMB"]
+      .filter((species) => rows.some((row) => row.species === species))
+      .flatMap(unscannedIds).map((id) => `<option value="${id}">`).join("");
+  }
+
+  function cellClass(row, field) {
+    const classes = [];
+    const edit = row.edits[field];
+    if (edit) classes.push("unsaved");
+    const corrected = field in row.corrected && !edit?.revert;
+    if (corrected || (edit && !edit.revert)) classes.push("corrected");
+    return classes.join(" ");
+  }
+
+  function scannedNote(row, index, field) {
+    if (row.isNew || row.added) return "";
+    if (!(field in row.corrected) || row.edits[field]?.revert) return "";
+    return `<span class="note">Scanned: ${escapeHtml(showValue(field, row.corrected[field]))}
+      <button class="link" data-revert="${index}" data-field="${field}">use scanned</button></span>`;
+  }
+
+  function rowHtml(row, index) {
+    const applies = view.species_steps[row.species] || [];
+    const moved = !row.isNew && serverIndex(row.animal_id) !== index;
+
+    const weight = shownValue(row, "weight");
+    const estimate = row.estimated_weight != null && !row.edits.weight
+      ? `<span class="note">≈ ${row.estimated_weight} with blood</span>` : "";
+
+    const stepCells = view.steps.map(({ step }) => {
+      if (!applies.includes(step)) return `<td class="na"></td>`;
+      const value = shownValue(row, step);
+      let options;
+      if (step === "sex") {
+        options = (value == null ? [`<option value="">not scanned</option>`] : [])
+          .concat(view.sex_names[row.species].map((name) => `<option ${name === value ? "selected" : ""}>${escapeHtml(name)}</option>`));
+      } else {
+        options = (value == null ? [`<option value="">not scanned</option>`] : [])
+          .concat([["true", "Yes"], ["false", "No"]].map(([v, label]) => `<option value="${v}" ${String(value) === v ? "selected" : ""}>${label}</option>`));
+      }
+      return `<td class="${cellClass(row, step)}">
+        <select data-index="${index}" data-field="${step}">${options.join("")}</select>
+        ${scannedNote(row, index, step)}</td>`;
+    }).join("");
+
+    const offals = shownValue(row, "offals");
+    const offalNames = (offals || []).map((code) => view.offal_names[code] || code).join(", ");
+    const offalNote = !row.isNew && !row.offals_from_label && !("offals" in row.corrected) && !row.edits.offals
+      ? `<span class="note">Not from this animal's label: type them in</span>` : "";
+    const offalCell = `<td class="${cellClass(row, "offals")}">
+      <input class="offals" value="${escapeHtml(showOffals(offals))}" placeholder="${row.isNew || !row.offals_from_label ? "e.g. L, H" : "no list"}" data-index="${index}" data-field="offals" title="${escapeHtml(offalNames)}">
+      ${offalNote}${scannedNote(row, index, "offals")}</td>`;
+
+    const target = renameTarget(row);
+    const sets = row.isNew ? `<span class="secondary-text">none</span>` : (setsHtml(row, !!target) || `<span class="secondary-text">none, added by hand</span>`)
+      + (row.sequences.length ? idSelect(`data-rename="${escapeHtml(row.animal_id)}"`, "Change ID…", row.species, row.animal_id, false) : "");
+
+    const hang = row.isNew ? `<span class="secondary-text">after saving</span>`
+      : row.hang.map((h) => `${escapeHtml(h.tag)} ${h.weight ?? "no weight"}`).join("<br>") || `<span class="secondary-text">none yet</span>`;
+
+    const added = row.isNew ? "Added, not saved yet" : row.added ? "Added by hand" : "";
+
+    return `<tr class="${row.added || row.isNew ? "added" : ""}">
+      <td class="order ${moved ? "unsaved" : ""}">${index + 1}</td>
+      <td class="move">
+        <button class="small" data-move="${index}" data-by="-1" ${index === 0 ? "disabled" : ""} title="Move up">▲</button>
+        <button class="small" data-move="${index}" data-by="1" ${index === rows.length - 1 ? "disabled" : ""} title="Move down">▼</button>
+      </td>
+      <td class="id ${target ? "unsaved" : ""}">${escapeHtml(row.animal_id)}<span class="note">${SPECIES_NAMES[row.species] || "species not known"}${added ? ` · ${added}` : ""}</span>
+        ${target ? `<span class="pending-note">Will change to ${escapeHtml(target)} when saved</span>` : ""}</td>
+      <td class="${cellClass(row, "weight")}">
+        <input type="number" min="0" step="0.5" value="${weight ?? ""}" data-index="${index}" data-field="weight">
+        ${estimate}${scannedNote(row, index, "weight")}</td>
+      ${stepCells}
+      ${offalCell}
+      <td class="sets">${sets}</td>
+      <td>${hang}</td>
+      <td>${row.yield != null ? `${row.yield}%` : ""}</td>
+      <td class="qa">${row.qa.map(escapeHtml).join("<br>")}</td>
+      <td>${row.added || row.isNew ? `<button class="small danger" data-remove="${index}">Remove</button>` : ""}</td>
+    </tr>`;
+  }
+
+  // Where a scan set will belong once saved.
+  function setOwner(set, row) {
+    if (!(set.id in moves)) return row.animal_id;
+    return moves[set.id] ?? set.scanned_as;
+  }
+
+  // A row's scan sets as they'll be once saved: its own that stay, the
+  // ones leaving (still shown, marked), and the ones arriving.
+  function previewSets(row) {
+    const own = (row.sequences || []).map((set) => ({ set, from: row, leaving: setOwner(set, row) !== row.animal_id }));
+    const arriving = rows.filter((other) => other !== row).flatMap((other) =>
+      (other.sequences || []).filter((set) => setOwner(set, other) === row.animal_id).map((set) => ({ set, from: other, arriving: true })));
+    return own.concat(arriving);
+  }
+
+  // Which set the animal will use once saved: the one picked here, or
+  // the one picked before if it stays, or else the most complete
+  // (the newest on a tie), the same way the server picks.
+  function previewInUse(row, staying) {
+    if (!staying.length) return null;
+    const has = (id) => staying.some(({ set }) => set.id === id);
+    if (row.animal_id in uses && uses[row.animal_id] !== null && has(uses[row.animal_id])) return uses[row.animal_id];
+    const picked = (row.sequences || []).find((set) => set.in_use && "sequence" in row.corrected);
+    if (!(row.animal_id in uses) && picked && has(picked.id)) return picked.id;
+    const applies = view.species_steps[row.species] || [];
+    const missing = (set) => applies.filter((step) => set.answers[step] == null).length;
+    return staying.map(({ set }) => set).sort((a, b) => missing(a) - missing(b) || b.id - a.id)[0].id;
+  }
+
+  // Whether the in-use set will be one picked by hand.
+  function previewPicked(row, inUse) {
+    if (row.animal_id in uses) return uses[row.animal_id] === inUse;
+    return (row.sequences || []).some((set) => set.id === inUse && set.in_use && "sequence" in row.corrected);
+  }
+
+  function setsHtml(row, renaming) {
+    const entries = previewSets(row);
+    const staying = entries.filter((entry) => !entry.leaving);
+    const inUse = renaming ? null : previewInUse(row, staying);
+    const picked = previewPicked(row, inUse);
+    const changing = staying.length !== (row.sequences || []).length || entries.some((entry) => entry.arriving)
+      || (row.sequences || []).some((set) => set.in_use !== (set.id === inUse));
+    return entries.map((entry) => setHtml(row, entry, { renaming, inUse, picked, choosable: staying.length > 1, changing })).join("");
+  }
+
+  function setHtml(row, { set, from, leaving, arriving }, { renaming, inUse, picked, choosable, changing }) {
+    const applies = view.species_steps[row.species] || [];
+    const answers = applies.map((step) => {
+      const value = set.answers[step];
+      const label = view.steps.find((s) => s.step === step).label;
+      if (value == null) return `${label} —`;
+      return step === "sex" ? value : `${label} ${value ? "Yes" : "No"}`;
+    }).join(" · ");
+    const weight = set.weight == null ? "no weight" : `${set.weight} lb`;
+    const usedNow = !leaving && set.id === inUse;
+    const scannedElsewhere = set.scanned_as !== row.animal_id;
+
+    let pending = "";
+    if (leaving && !renaming) pending = moves[set.id] ? `Will move to ${moves[set.id]} when saved` : `Will move back to ${set.scanned_as} when saved`;
+    else if (arriving) pending = `Arriving from ${from.animal_id} when saved`;
+
+    let status = "";
+    if (usedNow) status = `${changing ? "will be " : ""}in use${picked ? ", picked by hand" : ""}`;
+
+    const actions = [];
+    if (!leaving && !usedNow && choosable && !renaming) actions.push(`<button class="small" data-use="${set.id}" data-animal="${escapeHtml(row.animal_id)}">Use</button>`);
+    if (usedNow && picked) actions.push(`<button class="link" data-use="" data-animal="${escapeHtml(row.animal_id)}">pick automatically</button>`);
+    if (!arriving) {
+      actions.push(idSelect(`data-move-set="${set.id}"`, "Move to…", row.species, row.animal_id, true));
+      if (scannedElsewhere && !(set.id in moves)) actions.push(`<button class="link" data-move-back="${set.id}">move back to ${escapeHtml(set.scanned_as)}</button>`);
+    }
+    if (arriving || (leaving && !renaming)) actions.push(`<button class="link" data-cancel-move="${set.id}">cancel move</button>`);
+
+    return `<div class="set ${usedNow ? "in-use" : ""} ${pending || (changing && usedNow) ? "unsaved" : ""}" ${leaving && !renaming ? 'style="opacity:0.6"' : ""}>
+      <span class="when">${indianaTime(set.recorded_at)}</span> · ${weight}${status ? ` · <strong>${status}</strong>` : ""}
+      ${scannedElsewhere ? `<br><span class="secondary-text">Scanned as ${escapeHtml(set.scanned_as)} (offals ${escapeHtml(showOffals(set.offals) || "no list")})</span>` : ""}
+      <br>${escapeHtml(answers)}
+      ${pending ? `<span class="pending-note">${escapeHtml(pending)}</span>` : ""}
+      <br>${actions.join("")}</div>`;
+  }
+
+  // The number an animal ID starts with ("2286B" -> 2286), or null.
+  function animalNumber(id) {
+    const found = /^\d+/.exec(id);
+    return found ? Number(found[0]) : null;
+  }
+
+  // IDs between the day's first and last animal numbers that nobody
+  // has yet, for a species: the likely right ID for a wrong scan.
+  function unscannedIds(species) {
+    const letter = Object.keys(SPECIES_LETTERS).find((l) => SPECIES_LETTERS[l] === species);
+    const numbers = rows.map((row) => animalNumber(row.animal_id)).filter((n) => n !== null);
+    if (!numbers.length || !letter) return [];
+    const taken = new Set(numbers);
+    const ids = [];
+    for (let n = Math.min(...numbers); n <= Math.max(...numbers); n++) if (!taken.has(n)) ids.push(`${n}${letter}`);
+    return ids;
+  }
+
+  // A dropdown of animal IDs to move scan sets to. withAnimals lists the
+  // day's other animals of the species too, by order of slaughter.
+  function idSelect(attribute, label, species, current, withAnimals) {
+    const option = (id, text) => `<option value="${escapeHtml(id)}">${escapeHtml(text)}</option>`;
+    const animals = withAnimals
+      ? rows.map((row, index) => [row, index]).filter(([row]) => row.species === species && row.animal_id !== current && !row.isNew)
+          .map(([row, index]) => option(row.animal_id, `#${index + 1} ${row.animal_id}`)).join("")
+      : "";
+    const unscanned = unscannedIds(species).map((id) => option(id, id)).join("");
+    return `<select class="small" ${attribute}>
+      <option value="">${label}</option>
+      ${animals ? `<optgroup label="Animals scanned today">${animals}</optgroup>` : ""}
+      ${unscanned ? `<optgroup label="Not scanned today">${unscanned}</optgroup>` : ""}
+      <option value="other">Other ID…</option>
+    </select>`;
+  }
+
+  // The chosen ID from a move dropdown, asking for one for "Other ID…".
+  function chosenId(select, question) {
+    let id = select.value;
+    select.value = "";
+    if (id === "other") id = prompt(question) || "";
+    return id.trim().toUpperCase();
+  }
+
+  // ---------- events ----------
+
+  $("rows").addEventListener("change", (event) => {
+    const target = event.target;
+
+    if (target.dataset.moveSet) {
+      const [row, set] = findSet(Number(target.dataset.moveSet));
+      const to = chosenId(target, `Move ${setLabel(set)} from ${row.animal_id} to which animal ID?`);
+      if (to === row.animal_id) delete moves[set.id];
+      else if (to) moves[set.id] = to;
+      render();
+      return;
+    }
+
+    if (target.dataset.rename) {
+      const row = rows.find((r) => r.animal_id === target.dataset.rename);
+      const to = chosenId(target, `Change ${row.animal_id} to which animal ID?`);
+      if (to) row.sequences.forEach((set) => { moves[set.id] = to; });
+      render();
+      return;
+    }
+
+    if (!target.dataset.field) return;
+    const index = Number(target.dataset.index);
+    const field = target.dataset.field;
+    let value = target.value;
+    if (value === "" && field !== "offals") {
+      // Blank means leave it as it was.
+      delete rows[index].edits[field];
+      render();
+      return;
+    }
+    if (field === "offals") {
+      value = offalCodes(target.value);
+      if (value === null) { render(); return; }
+      if (JSON.stringify(value) === JSON.stringify(rows[index].offals)) { delete rows[index].edits.offals; render(); return; }
+      rows[index].edits.offals = { value };
+      render();
+      return;
+    }
+    if (field === "weight") value = Number(value);
+    else if (YES_NO.includes(field)) value = value === "true";
+    edit(index, field, value);
+  });
+
+  $("rows").addEventListener("click", (event) => {
+    const target = event.target.closest("button");
+    if (!target) return;
+    if (target.dataset.move) move(Number(target.dataset.move), Number(target.dataset.by));
+    else if (target.dataset.revert) revert(Number(target.dataset.revert), target.dataset.field);
+    else if (target.dataset.remove) remove(Number(target.dataset.remove));
+    else if (target.dataset.use !== undefined) {
+      uses[target.dataset.animal] = target.dataset.use ? Number(target.dataset.use) : null;
+      render();
+    } else if (target.dataset.moveBack) {
+      moves[Number(target.dataset.moveBack)] = null;
+      render();
+    } else if (target.dataset.cancelMove) {
+      delete moves[Number(target.dataset.cancelMove)];
+      render();
+    }
+  });
+
+  $("pending-list").addEventListener("click", (event) => {
+    const index = event.target.dataset.undo;
+    if (index === undefined) return;
+    pendingItems[Number(index)].undo();
+    render();
+  });
+
+  $("drop-all").addEventListener("click", () => {
+    if (confirm(`Drop all ${pendingItems.length} changes not saved yet?`)) { setView(view); message(""); }
+  });
+
+  $("add").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const id = $("add-id").value.trim().toUpperCase();
+    const species = SPECIES_LETTERS[id.slice(-1)];
+    if (!species) { message(`${id || "That"} isn't an animal ID: it must end in B, P, or L.`, "error"); return; }
+    if (rows.some((row) => row.animal_id === id)) { message(`${id} is already on ${view.date}.`, "error"); return; }
+
+    const at = Number($("add-at").value);
+    const index = at >= 1 && at <= rows.length ? at - 1 : rows.length;
+    const answers = Object.fromEntries((view.species_steps[species] || []).map((step) => [step, null]));
+    rows.splice(index, 0, {
+      animal_id: id, species, added: false, isNew: true, weight: null, estimated_weight: null,
+      ...answers, answers, corrected: {}, sequences: [], hang: [], yield: null, qa: [], edits: {},
+    });
+    $("add-id").value = "";
+    $("add-at").value = "";
+    message(`${id} added at #${index + 1}. Fill in its weight and answers, then save.`, "ok");
+    render();
+  });
+
+  $("save").addEventListener("click", async () => {
+    const list = changes();
+    if (!list.length) return;
+    const count = pendingItems.length;
+    $("save").disabled = true;
+    const response = await fetch("/corrections", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ date: view.date, changes: list }),
+    });
+    const data = await response.json();
+    if (!response.ok) { message(`Not saved: ${data.error}. Nothing was saved; your changes are still listed.`, "error"); render(); return; }
+    setView(data);
+    message(`Saved ${count} change${count === 1 ? "" : "s"}. Check the hang tags and yields.`, "ok");
+  });
+
+  $("reset-order").addEventListener("click", () => {
+    restoreOrder();
+    resetOrder = true;
+    render();
+  });
+
+  $("day").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (view && changes().length && !confirm("Drop your changes not saved yet?")) return;
+    message("");
+    load($("date").value);
+  });
+
+  window.addEventListener("beforeunload", (event) => {
+    if (view && changes().length) event.preventDefault();
+  });
+
+  function message(text, kind) {
+    $("message").textContent = text || "";
+    $("message").className = kind || "";
+  }
+
+  load(new URLSearchParams(location.search).get("date") || new Date().toLocaleDateString("en-CA", { timeZone: "America/Indiana/Indianapolis" }));
+</script>
+</body>
+</html>

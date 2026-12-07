@@ -42,6 +42,22 @@ ANIMAL_DETAILS_SCHEMA = """
     """
 
 
+# Hand corrections from the /edit page, one field of one animal (or
+# of one scan sequence) per row, added and never changed. See
+# corrections.py.
+CORRECTIONS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS corrections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        slaughter_date TEXT NOT NULL,
+        animal_id TEXT NOT NULL,
+        sequence_id INTEGER,
+        field TEXT NOT NULL,
+        value TEXT,
+        recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+    """
+
+
 def columns(conn, table):
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
@@ -89,6 +105,8 @@ def init(conn):
         # Databases created before #71 have no offals column.
         if "offals" not in columns(conn, "animal_details"):
             conn.execute("ALTER TABLE animal_details ADD COLUMN offals TEXT")
+
+        conn.execute(CORRECTIONS_SCHEMA)
 
         conn.commit()
 

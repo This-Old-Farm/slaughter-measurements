@@ -17,6 +17,7 @@ class InitTest(unittest.TestCase):
         self.assertIn("scan_code", schema.columns(self.conn, "measurements"))
         self.assertIn("firearm", schema.columns(self.conn, "animal_details"))
         self.assertIn("offals", schema.columns(self.conn, "animal_details"))
+        self.assertIn("field", schema.columns(self.conn, "corrections"))
 
     def test_details_from_before_71_get_offals(self):
         self.conn.execute(

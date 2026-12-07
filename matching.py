@@ -2,8 +2,12 @@
 Match live station animals to hang station tags.
 
 This is a prototype that may move to lapis, so it only reads the
-measurements and animal_details tables and nothing else in this
-repository depends on how it works.
+measurements, animal_details and corrections tables and nothing else
+in this repository depends on how it works.
+
+Hand corrections from the /edit page (see corrections.py) are applied
+to the live animals before matching: their order, values, and animals
+added because their ID was never scanned.
 
 Animals are matched to hang tags by order: the nth animal scanned at
 the live station owns the next hang tags in the order they were first
@@ -26,6 +30,7 @@ pairing is visible rather than silently accepted:
   weigh close to the same
 """
 
+import corrections
 import local_time
 import scan_sequence
 
@@ -71,15 +76,40 @@ def yes_no(value):
     return None if value is None else bool(value)
 
 
-def load_scans(conn, station, date):
+def load_scans(conn, station, date, fixes=None):
     """
     Return one dict per scan code scanned at a station on an Indiana
     date (YYYY-MM-DD), in the order each code was first scanned.
 
     Measurements without a scan code were recorded before scan codes
     existed and cannot be matched, so they are left out.
+
+    fixes is the day's hand corrections (see corrections.load). Here
+    they move live scan sequences, with their weights, to another
+    animal ID, and choose which sequence an animal uses; the rest are
+    applied by corrections.apply.
     """
     start, end = local_time.utc_bounds(date)
+    moved = fixes["sequences"] if fixes else {}
+    chosen = {
+        animal_id: fields["sequence"]
+        for animal_id, fields in (fixes["animals"] if fixes else {}).items()
+        if "sequence" in fields
+    }
+
+    # A moved sequence takes its weight along to its new animal ID.
+    owner = {}
+
+    if station == "live" and moved:
+        for sequence_id, measurement_id in conn.execute(
+            """
+            SELECT id, measurement_id FROM animal_details
+            WHERE measurement_id IS NOT NULL AND recorded_at >= ? AND recorded_at < ?
+            """,
+            (start, end),
+        ):
+            if sequence_id in moved:
+                owner[measurement_id] = moved[sequence_id]
 
     rows = conn.execute(
         """
@@ -97,6 +127,7 @@ def load_scans(conn, station, date):
     weights = {}
 
     for measurement_id, scan_code, weight, recorded_at in rows:
+        scan_code = owner.get(measurement_id, scan_code)
         scan = scans.setdefault(scan_code, new_scan(scan_code))
         first_scanned.setdefault(scan_code, recorded_at)
         weights[measurement_id] = weight
@@ -113,7 +144,7 @@ def load_scans(conn, station, date):
             scan["recorded_at"] = recorded_at
 
     if station == "live":
-        for sequence in load_sequences(conn, start, end, weights):
+        for sequence in load_sequences(conn, start, end, weights, moved):
             animal_id = sequence["animal_id"]
             scans.setdefault(animal_id, new_scan(animal_id))
             scans[animal_id]["sequences"].append(sequence)
@@ -124,7 +155,7 @@ def load_scans(conn, station, date):
             first_scanned[animal_id] = min(first, sequence["recorded_at"])
 
         for scan in scans.values():
-            use_best_sequence(scan)
+            use_best_sequence(scan, chosen.get(scan["scan_code"]))
 
     # sorted() is stable, so codes first scanned in the same second
     # keep the order they were read in.
@@ -140,11 +171,13 @@ def new_scan(scan_code):
     }
 
 
-def load_sequences(conn, start, end, weights):
+def load_sequences(conn, start, end, weights, moved=None):
     """
     Every live scan sequence started in a UTC range, oldest first,
-    numbered per animal. weights maps measurement ids to weights.
+    numbered per animal. weights maps measurement ids to weights, and
+    moved maps the ids of sequences moved by hand to their animal ID.
     """
+    moved = moved or {}
     rows = conn.execute(
         """
         SELECT
@@ -182,6 +215,10 @@ def load_sequences(conn, start, end, weights):
         offals,
         recorded_at,
     ) in rows:
+        # The ID on the label that was scanned, which is where the
+        # offals came from, even if the sequence was moved by hand.
+        scanned_as = animal_id
+        animal_id = moved.get(sequence_id, animal_id)
         entries[animal_id] = entries.get(animal_id, 0) + 1
 
         # None means the step wasn't scanned or doesn't apply to the
@@ -201,6 +238,7 @@ def load_sequences(conn, start, end, weights):
                 "id": sequence_id,
                 "entry": entries[animal_id],
                 "animal_id": animal_id,
+                "scanned_as": scanned_as,
                 "species": species,
                 **answers,
                 "missing": [step for step in steps if answers[step] is None],
@@ -230,23 +268,49 @@ def offal_list(offals):
     return [code for code in offals.split(",") if code]
 
 
-def use_best_sequence(scan):
+def completeness(sequence):
+    return (-len(sequence["missing"]), sequence["entry"])
+
+
+def use_best_sequence(scan, chosen=None):
     """
     Take the animal's details from its most complete scan sequence.
     A rescan is usually a correction, so the newer one wins a tie.
     Every sequence stays in scan["sequences"].
+
+    chosen is the id of a sequence picked by hand on /edit. It wins,
+    and so does its weight, if it has a valid one.
+
+    Offals come from the animal's own label, so a sequence moved here
+    from another label never gives its offals: they come from the most
+    complete sequence scanned from this animal's label, and are None
+    with offals_from_label False when there is none.
     """
     best = None
+    picked = [sequence for sequence in scan["sequences"] if sequence["id"] == chosen]
 
-    if scan["sequences"]:
-        best = max(
-            scan["sequences"],
-            key=lambda sequence: (-len(sequence["missing"]), sequence["entry"]),
-        )
+    if picked:
+        best = picked[0]
+
+        if best["weight"] is not None and not capture_failed(best["weight"]):
+            scan["weight"] = best["weight"]
+            scan["measurement_id"] = best["measurement_id"]
+            scan["recorded_at"] = best["recorded_at"]
+
+    elif scan["sequences"]:
+        best = max(scan["sequences"], key=completeness)
+
+    if best:
         best["in_use"] = True
 
-    for field in ["species", *scan_sequence.YES_NO_CODES, "sex", "offals"]:
+    for field in ["species", *scan_sequence.YES_NO_CODES, "sex"]:
         scan[field] = best[field] if best else None
+
+    own = [sequence for sequence in scan["sequences"] if sequence["scanned_as"] == scan["scan_code"]]
+    label = best if best in own else max(own, key=completeness, default=None)
+
+    scan["offals"] = label["offals"] if label else None
+    scan["offals_from_label"] = label is not None or not scan["sequences"]
 
 
 def check_yield(species, live_weight, hang_weights):
@@ -325,8 +389,14 @@ def match(live_scans, hang_scans):
                 f"using entry {in_use[0]['entry']}"
             )
 
-        if in_use and in_use[0]["missing"]:
-            qa.append(f"live scan sequence missing {', '.join(in_use[0]['missing'])}")
+        # From the animal's values after corrections, so a step filled
+        # in by hand isn't missing.
+        missing = [
+            step for step in scan_sequence.STEPS.get(live["species"], []) if live[step] is None
+        ]
+
+        if live["sequences"] and missing:
+            qa.append(f"live scan sequence missing {', '.join(missing)}")
 
         # Only cows can be dairy, so another sex marked dairy is likely a
         # wrong scan. It's saved as scanned and only flagged here (#76).
@@ -386,6 +456,10 @@ def match(live_scans, hang_scans):
                 "dairy": live["dairy"],
                 "sex": live["sex"],
                 "offals": live["offals"],
+                # Fields corrected by hand, each with its scanned value.
+                "corrected": live.get("corrected", {}),
+                # Added by hand because the animal ID was never scanned.
+                "added": live.get("added", False),
                 "live": live,
                 "hang": hang,
                 "complete": complete,
@@ -400,11 +474,21 @@ def match(live_scans, hang_scans):
     }
 
 
+def live_animals(conn, date):
+    """
+    The live animals of an Indiana date (YYYY-MM-DD), with the day's
+    hand corrections applied, in slaughter order.
+    """
+    fixes = corrections.load(conn, date)
+
+    return corrections.apply(load_scans(conn, "live", date, fixes), fixes)
+
+
 def match_day(conn, date):
     """
     Match every live and hang scan recorded on an Indiana date (YYYY-MM-DD).
     """
     return match(
-        load_scans(conn, "live", date),
+        live_animals(conn, date),
         load_scans(conn, "hang", date),
     )

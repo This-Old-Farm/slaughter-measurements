@@ -30,6 +30,13 @@ Endpoints:
         GET /live_status: the animal being scanned now and today's
         live animals. See live_status.py.
 
+    GET /edit[?date=YYYY-MM-DD]
+        The scan editor: fix a day's live animals by hand (their
+        order, live weight and step answers) and add an animal whose
+        ID was never scanned. Fed by GET /edit_data?date=YYYY-MM-DD,
+        and saves with POST /corrections. Scans are never changed;
+        corrections are saved beside them. See corrections.py.
+
     GET, POST /practice
         The fake scales' settings while practice.py is running, for
         the practice panel on /live. Not found otherwise.
@@ -58,6 +65,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import corrections
 import live_status
 import local_time
 import matching
@@ -143,6 +151,17 @@ def get_next_order_of_slaughter(station_name, conn):
     if max_order is None:
         return 1
     return max_order + 1
+
+
+def editor_view(conn, date):
+    """The /edit page's data for an Indiana date (YYYY-MM-DD)."""
+    view = corrections.editor_view(
+        matching.match_day(conn, date),
+        order_corrected=corrections.load(conn, date)["order"] is not None,
+    )
+    view["date"] = corrections.day(date)
+
+    return view
 
 
 def carcass_id(scan_code):
@@ -246,7 +265,40 @@ class Handler(BaseHTTPRequestHandler):
         with open(PRACTICE_CONTROL, encoding="utf-8") as control:
             return json.load(control)
 
+    def save_corrections(self):
+        """
+        POST /corrections with {"date": "YYYY-MM-DD", "changes": [...]}
+        (see corrections.save). Answers with the day's editor view.
+        """
+        conn = sqlite3.connect(DB_PATH)
+
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            request = json.loads(self.rfile.read(length))
+            date = request["date"]
+            changes = request["changes"]
+
+            if not isinstance(changes, list):
+                raise corrections.Invalid("changes must be a list")
+
+            corrections.save(conn, date, changes, matching.live_animals(conn, date))
+            view = editor_view(conn, date)
+
+        except (KeyError, TypeError, ValueError) as error:
+            # ValueError covers bad JSON, a bad date and corrections.Invalid.
+            self._send(400, json.dumps({"error": str(error)}), "application/json")
+            return
+
+        finally:
+            conn.close()
+
+        self._send(200, json.dumps(view), "application/json")
+
     def do_POST(self):
+
+        if urlparse(self.path).path == "/corrections":
+            self.save_corrections()
+            return
 
         if urlparse(self.path).path != "/practice" or not PRACTICE_CONTROL:
             self._send(404, "not found", "text/plain")
@@ -337,6 +389,32 @@ class Handler(BaseHTTPRequestHandler):
                     page.read(),
                     "text/html; charset=utf-8",
                 )
+
+            return
+
+        if parsed.path == "/edit":
+            with open(os.path.join(PAGES_DIR, "edit.html"), encoding="utf-8") as page:
+                self._send(200, page.read(), "text/html; charset=utf-8")
+
+            return
+
+        if parsed.path == "/edit_data":
+            date_str = qs.get("date", [local_time.local_today().isoformat()])[0]
+
+            conn = sqlite3.connect(DB_PATH)
+
+            try:
+                view = editor_view(conn, date_str)
+
+            except ValueError:
+                self._send(400, json.dumps({"error": "date must be YYYY-MM-DD"}), "application/json")
+
+                return
+
+            finally:
+                conn.close()
+
+            self._send(200, json.dumps(view), "application/json")
 
             return
 
@@ -835,6 +913,8 @@ class Handler(BaseHTTPRequestHandler):
             "}"
             "function scanStatus(animalId, seq, count) {"
             "    const parts = [];"
+            "    if (seq.scanned_as && seq.scanned_as !== animalId)"
+            "        parts.push(`scanned as ${seq.scanned_as}, moved here on /edit`);"
             "    if (count > 1) parts.push(`entry ${seq.entry} of ${count}`);"
             "    if (!seq.in_use) parts.push('not used');"
             "    if (seq.measurement_id === null) parts.push('no weight');"
@@ -866,6 +946,7 @@ class Handler(BaseHTTPRequestHandler):
             "        sequences.forEach(seq => {"
             "            const scans = {"
             "                animalId: animal.animal_id,"
+            "                order: animal.order,"
             "                plus30: plus30Text(seq),"
             "                text: scanStatus(animal.animal_id, seq, sequences.length),"
             "                flagged: !seq.in_use || seq.missing.length > 0,"
@@ -883,6 +964,7 @@ class Handler(BaseHTTPRequestHandler):
             "    return data"
             "        .filter(r => r.station === 'live')"
             "        .map(r => ({...r, scans: statuses[r.id] || null}))"
+            "        .map(r => ({...r, order_of_slaughter: r.scans ? r.scans.order : r.order_of_slaughter}))"
             "        .concat(unweighed)"
             "        .sort((a, b) => b.recorded_at.localeCompare(a.recorded_at));"
             "}"
